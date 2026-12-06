@@ -101,8 +101,11 @@ static int nfq_cb(struct nfq_q_handle *qh, struct nfgenmsg *nfmsg,
 
     hwph = nfq_get_packet_hw(nfa);
     if (hwph) {
-        sll.sll_halen = sizeof(hwph->hw_addr);
-        memcpy(sll.sll_addr, hwph->hw_addr, sizeof(hwph->hw_addr));
+        uint16_t alen = ntohs(hwph->hw_addrlen);
+        if (alen > 0 && alen <= sizeof(hwph->hw_addr)) {
+            sll.sll_halen = (unsigned char) alen;
+            memcpy(sll.sll_addr, hwph->hw_addr, alen);
+        }
     }
 
     nfq_accept_ctx_t actx = {qh, pkt_id, 0, 0};

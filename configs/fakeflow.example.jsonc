@@ -55,13 +55,13 @@
         "domain": ["*speedtest*", ".10010.com", ".baidu.com"]
       }
     },
-    // Example: limit obfuscation to a specific LAN host (IP, CIDR, or DNS hostname)
+    // Example: limit obfuscation to a specific LAN host by MAC (matches both IPv4 & dynamic IPv6)
     // {
-    //   "name": "nas_pt_only",
+    //   "name": "nas_inbound_only",
     //   "action": "obfuscate",
-    //   "trigger": "payload",
-    //   "match": { "direction": "outbound", "l4": "tcp", "src_host": ["192.168.1.50"], "proto": ["bt", "raw"] },
-    //   "decoy": "tls_pool"
+    //   "trigger": "handshake",
+    //   "match": { "direction": "inbound", "l4": "tcp", "mac": ["00:11:22:33:44:55"] },
+    //   "decoy": "tls_speedtest"
     // },
     {
       "name": "port5201_tcp",

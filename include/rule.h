@@ -35,6 +35,8 @@ typedef struct {
     ff_ip_t dst_ip;
     uint16_t src_port;
     uint16_t dst_port;
+    uint8_t mac[6];
+    int has_mac;
     ff_l7_info_t l7;
     int has_l7;
 } ff_match_ctx_t;

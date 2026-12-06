@@ -86,6 +86,10 @@ static int match_l3_l4(const ff_rule_t *r, const ff_match_ctx_t *ctx)
         !ff_net_cidr_list_match(&ctx->dst_ip, r->any_ips, r->any_ip_cnt)) {
         return 0;
     }
+    if (r->mac_cnt &&
+        !ff_net_mac_list_match(ctx->mac, ctx->has_mac, r->macs, r->mac_cnt)) {
+        return 0;
+    }
     if (r->src_port_cnt && !ff_net_port_list_match(ctx->src_port, r->src_ports,
                                                    r->src_port_cnt)) {
         return 0;

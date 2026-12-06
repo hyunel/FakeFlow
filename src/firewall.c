@@ -42,6 +42,9 @@ static int rules_match_private_ip(const ff_config_t *cfg)
     size_t i, j;
     for (i = 0; i < cfg->rule_cnt; i++) {
         const ff_rule_t *r = &cfg->rules[i];
+        if (r->mac_cnt > 0) {
+            return 1;
+        }
         for (j = 0; j < r->src_ip_cnt; j++) {
             if (ff_net_ip_is_private(&r->src_ips[j].addr)) {
                 return 1;
@@ -138,6 +141,68 @@ static int build_nft_port_set(const ff_config_t *cfg, char *buf, size_t sz)
     return 0;
 }
 
+/* Return 1 if every obfuscate rule restricts to positive MAC(s) so filtering
+ * can be pushed directly into the kernel FORWARD hook. */
+static int collect_kernel_macs(const ff_config_t *cfg,
+                               uint8_t macs[FF_MAX_MACS][6], size_t *cnt_out)
+{
+    size_t i, j, k, cnt = 0;
+    int has_obf = 0;
+
+    for (i = 0; i < cfg->rule_cnt; i++) {
+        const ff_rule_t *r = &cfg->rules[i];
+        int rule_pos = 0;
+        if (r->action != FF_ACTION_OBFUSCATE) {
+            continue;
+        }
+        has_obf = 1;
+        for (j = 0; j < r->mac_cnt; j++) {
+            if (r->macs[j].negate) {
+                continue;
+            }
+            rule_pos = 1;
+            int dup = 0;
+            for (k = 0; k < cnt; k++) {
+                if (memcmp(macs[k], r->macs[j].addr, 6) == 0) {
+                    dup = 1;
+                    break;
+                }
+            }
+            if (!dup) {
+                if (cnt >= FF_MAX_MACS) {
+                    return 0;
+                }
+                memcpy(macs[cnt++], r->macs[j].addr, 6);
+            }
+        }
+        if (!rule_pos) {
+            return 0;
+        }
+    }
+    *cnt_out = cnt;
+    return has_obf && cnt > 0;
+}
+
+static int build_nft_mac_set(uint8_t macs[][6], size_t cnt, char *buf,
+                             size_t sz)
+{
+    size_t i, off = 0;
+    if (cnt == 0 || append_fmt(buf, sz, &off, "{ ") < 0) {
+        return -1;
+    }
+    for (i = 0; i < cnt; i++) {
+        if (i > 0 && append_fmt(buf, sz, &off, ", ") < 0) {
+            return -1;
+        }
+        if (append_fmt(buf, sz, &off, "%02x:%02x:%02x:%02x:%02x:%02x",
+                       macs[i][0], macs[i][1], macs[i][2], macs[i][3],
+                       macs[i][4], macs[i][5]) < 0) {
+            return -1;
+        }
+    }
+    return append_fmt(buf, sz, &off, " }");
+}
+
 static int nft_setup_family(const ff_config_t *cfg, int is_v6, int need_tcp,
                             int need_udp)
 {
@@ -150,8 +215,12 @@ static int nft_setup_family(const ff_config_t *cfg, int is_v6, int need_tcp,
 
     char script[8192];
     char port_set[512];
+    char mac_set[512];
+    uint8_t kmacs[FF_MAX_MACS][6];
+    size_t kmac_cnt = 0;
     size_t off = 0, i;
     int has_ports = 0;
+    int mac_only = collect_kernel_macs(cfg, kmacs, &kmac_cnt);
     const char *fam = is_v6 ? "ip6" : "ip";
     const char *const *priv = is_v6 ? priv6 : priv4;
     size_t priv_cnt = is_v6 ? (sizeof(priv6) / sizeof(priv6[0]))
@@ -161,13 +230,18 @@ static int nft_setup_family(const ff_config_t *cfg, int is_v6, int need_tcp,
         build_nft_port_set(cfg, port_set, sizeof(port_set)) == 0) {
         has_ports = 1;
     }
+    if (mac_only &&
+        build_nft_mac_set(kmacs, kmac_cnt, mac_set, sizeof(mac_set)) < 0) {
+        mac_only = 0;
+    }
 
     if (append_fmt(script, sizeof(script), &off, "table %s fakeflow {\n",
                    fam) < 0) {
         return -1;
     }
 
-    /* Prerouting chain (inbound packets, priority mangle - 5) */
+    /* Prerouting chain: always drop hop-2 ICMP Time Exceeded; skip NFQUEUE
+     * queuing when all rules are kernel MAC-filtered on FORWARD. */
     if (append_fmt(script, sizeof(script), &off,
                    "  chain ff_prerouting {\n"
                    "    type filter hook prerouting priority mangle - 5; "
@@ -176,23 +250,25 @@ static int nft_setup_family(const ff_config_t *cfg, int is_v6, int need_tcp,
                    is_v6 ? "icmpv6" : "icmp") < 0) {
         return -1;
     }
-    for (i = 0; i < priv_cnt; i++) {
-        if (append_fmt(script, sizeof(script), &off,
-                       "    %s saddr %s return;\n", fam, priv[i]) < 0) {
-            return -1;
-        }
-    }
-    if (cfg->all_ifaces) {
-        if (append_fmt(script, sizeof(script), &off, "    jump ff_in;\n") <
-            0) {
-            return -1;
-        }
-    } else {
-        for (i = 0; i < cfg->iface_cnt; i++) {
+    if (!mac_only) {
+        for (i = 0; i < priv_cnt; i++) {
             if (append_fmt(script, sizeof(script), &off,
-                           "    iifname \"%s\" jump ff_in;\n",
-                           cfg->ifaces[i]) < 0) {
+                           "    %s saddr %s return;\n", fam, priv[i]) < 0) {
                 return -1;
+            }
+        }
+        if (cfg->all_ifaces) {
+            if (append_fmt(script, sizeof(script), &off,
+                           "    jump ff_dispatch;\n") < 0) {
+                return -1;
+            }
+        } else {
+            for (i = 0; i < cfg->iface_cnt; i++) {
+                if (append_fmt(script, sizeof(script), &off,
+                               "    iifname \"%s\" jump ff_dispatch;\n",
+                               cfg->ifaces[i]) < 0) {
+                    return -1;
+                }
             }
         }
     }
@@ -200,48 +276,13 @@ static int nft_setup_family(const ff_config_t *cfg, int is_v6, int need_tcp,
         return -1;
     }
 
-    /* Postrouting TCP: use pre-SNAT (mangle - 5) if rules match LAN/private
-     * IPs */
-    if (need_tcp) {
-        const char *tcp_prio = g_tcp_pre_snat ? "mangle - 5" : "srcnat + 5";
+    if (cfg->has_mac_rule) {
+        /* Hook FORWARD while skb->dev is still the LAN Ethernet interface so
+         * ether saddr and NFQA_HWADDR work even when oif is L3 (e.g. PPPoE).
+         */
         if (append_fmt(script, sizeof(script), &off,
-                       "  chain ff_post_tcp {\n"
-                       "    type filter hook postrouting priority %s; policy "
-                       "accept;\n",
-                       tcp_prio) < 0) {
-            return -1;
-        }
-        for (i = 0; i < priv_cnt; i++) {
-            if (append_fmt(script, sizeof(script), &off,
-                           "    %s daddr %s return;\n", fam, priv[i]) < 0) {
-                return -1;
-            }
-        }
-        if (cfg->all_ifaces) {
-            if (append_fmt(script, sizeof(script), &off,
-                           "    jump ff_rules_tcp;\n") < 0) {
-                return -1;
-            }
-        } else {
-            for (i = 0; i < cfg->iface_cnt; i++) {
-                if (append_fmt(script, sizeof(script), &off,
-                               "    oifname \"%s\" jump ff_rules_tcp;\n",
-                               cfg->ifaces[i]) < 0) {
-                    return -1;
-                }
-            }
-        }
-        if (append_fmt(script, sizeof(script), &off, "  }\n") < 0) {
-            return -1;
-        }
-    }
-
-    /* Postrouting UDP chain: priority mangle - 5 (pre-SNAT so SOCK_RAW decoy
-     * gets SNATed) */
-    if (need_udp) {
-        if (append_fmt(script, sizeof(script), &off,
-                       "  chain ff_post_udp {\n"
-                       "    type filter hook postrouting priority mangle - 5; "
+                       "  chain ff_forward {\n"
+                       "    type filter hook forward priority mangle - 5; "
                        "policy accept;\n") < 0) {
             return -1;
         }
@@ -251,15 +292,20 @@ static int nft_setup_family(const ff_config_t *cfg, int is_v6, int need_tcp,
                 return -1;
             }
         }
+        if (mac_only &&
+            append_fmt(script, sizeof(script), &off,
+                       "    ether saddr != %s return;\n", mac_set) < 0) {
+            return -1;
+        }
         if (cfg->all_ifaces) {
             if (append_fmt(script, sizeof(script), &off,
-                           "    jump ff_rules_udp;\n") < 0) {
+                           "    jump ff_dispatch;\n") < 0) {
                 return -1;
             }
         } else {
             for (i = 0; i < cfg->iface_cnt; i++) {
                 if (append_fmt(script, sizeof(script), &off,
-                               "    oifname \"%s\" jump ff_rules_udp;\n",
+                               "    oifname \"%s\" jump ff_dispatch;\n",
                                cfg->ifaces[i]) < 0) {
                     return -1;
                 }
@@ -268,11 +314,119 @@ static int nft_setup_family(const ff_config_t *cfg, int is_v6, int need_tcp,
         if (append_fmt(script, sizeof(script), &off, "  }\n") < 0) {
             return -1;
         }
+
+        if (!mac_only) {
+            if (append_fmt(script, sizeof(script), &off,
+                           "  chain ff_output {\n"
+                           "    type filter hook output priority mangle - 5; "
+                           "policy accept;\n") < 0) {
+                return -1;
+            }
+            for (i = 0; i < priv_cnt; i++) {
+                if (append_fmt(script, sizeof(script), &off,
+                               "    %s daddr %s return;\n", fam,
+                               priv[i]) < 0) {
+                    return -1;
+                }
+            }
+            if (cfg->all_ifaces) {
+                if (append_fmt(script, sizeof(script), &off,
+                               "    jump ff_dispatch;\n") < 0) {
+                    return -1;
+                }
+            } else {
+                for (i = 0; i < cfg->iface_cnt; i++) {
+                    if (append_fmt(script, sizeof(script), &off,
+                                   "    oifname \"%s\" jump ff_dispatch;\n",
+                                   cfg->ifaces[i]) < 0) {
+                        return -1;
+                    }
+                }
+            }
+            if (append_fmt(script, sizeof(script), &off, "  }\n") < 0) {
+                return -1;
+            }
+        }
+    } else {
+        /* Postrouting TCP: use pre-SNAT (mangle - 5) if rules match
+         * LAN/private IPs */
+        if (need_tcp) {
+            const char *tcp_prio = g_tcp_pre_snat ? "mangle - 5"
+                                                  : "srcnat + 5";
+            if (append_fmt(
+                    script, sizeof(script), &off,
+                    "  chain ff_post_tcp {\n"
+                    "    type filter hook postrouting priority %s; policy "
+                    "accept;\n",
+                    tcp_prio) < 0) {
+                return -1;
+            }
+            for (i = 0; i < priv_cnt; i++) {
+                if (append_fmt(script, sizeof(script), &off,
+                               "    %s daddr %s return;\n", fam,
+                               priv[i]) < 0) {
+                    return -1;
+                }
+            }
+            if (cfg->all_ifaces) {
+                if (append_fmt(script, sizeof(script), &off,
+                               "    jump ff_rules_tcp;\n") < 0) {
+                    return -1;
+                }
+            } else {
+                for (i = 0; i < cfg->iface_cnt; i++) {
+                    if (append_fmt(script, sizeof(script), &off,
+                                   "    oifname \"%s\" jump ff_rules_tcp;\n",
+                                   cfg->ifaces[i]) < 0) {
+                        return -1;
+                    }
+                }
+            }
+            if (append_fmt(script, sizeof(script), &off, "  }\n") < 0) {
+                return -1;
+            }
+        }
+
+        /* Postrouting UDP chain: priority mangle - 5 (pre-SNAT so SOCK_RAW
+         * decoy gets SNATed) */
+        if (need_udp) {
+            if (append_fmt(
+                    script, sizeof(script), &off,
+                    "  chain ff_post_udp {\n"
+                    "    type filter hook postrouting priority mangle - 5; "
+                    "policy accept;\n") < 0) {
+                return -1;
+            }
+            for (i = 0; i < priv_cnt; i++) {
+                if (append_fmt(script, sizeof(script), &off,
+                               "    %s daddr %s return;\n", fam,
+                               priv[i]) < 0) {
+                    return -1;
+                }
+            }
+            if (cfg->all_ifaces) {
+                if (append_fmt(script, sizeof(script), &off,
+                               "    jump ff_rules_udp;\n") < 0) {
+                    return -1;
+                }
+            } else {
+                for (i = 0; i < cfg->iface_cnt; i++) {
+                    if (append_fmt(script, sizeof(script), &off,
+                                   "    oifname \"%s\" jump ff_rules_udp;\n",
+                                   cfg->ifaces[i]) < 0) {
+                        return -1;
+                    }
+                }
+            }
+            if (append_fmt(script, sizeof(script), &off, "  }\n") < 0) {
+                return -1;
+            }
+        }
     }
 
-    /* Inbound dispatch chain */
+    /* Protocol dispatch chain */
     if (append_fmt(script, sizeof(script), &off,
-                   "  chain ff_in {\n"
+                   "  chain ff_dispatch {\n"
                    "    meta mark and %" PRIu32 " == %" PRIu32 " return;\n",
                    cfg->fwmask, cfg->fwmark) < 0) {
         return -1;
@@ -388,6 +542,8 @@ static void ipt_cleanup_family(int is_v6)
         {"-F", "FAKEFLOW_D", NULL},
         {"-D", "PREROUTING", "-j", "FAKEFLOW_S", NULL},
         {"-D", "POSTROUTING", "-j", "FAKEFLOW_D", NULL},
+        {"-D", "FORWARD", "-j", "FAKEFLOW_D", NULL},
+        {"-D", "OUTPUT", "-j", "FAKEFLOW_D", NULL},
         {"-X", "FAKEFLOW_R", NULL},
         {"-X", "FAKEFLOW_S", NULL},
         {"-X", "FAKEFLOW_D", NULL},
@@ -439,8 +595,11 @@ static int ipt_setup_family(const ff_config_t *cfg, int is_v6, int need_tcp,
     size_t priv_cnt = is_v6 ? (sizeof(priv6) / sizeof(priv6[0]))
                             : (sizeof(priv4) / sizeof(priv4[0]));
     char xmark[64], nfq[32], tcp_cb[32], udp_cb[32], mp_ports[256];
+    uint8_t kmacs[FF_MAX_MACS][6];
+    size_t kmac_cnt = 0;
+    int mac_only = collect_kernel_macs(cfg, kmacs, &kmac_cnt);
     int has_ports = 0;
-    size_t i;
+    size_t i, j;
 
     snprintf(xmark, sizeof(xmark), "%" PRIu32 "/%" PRIu32, cfg->fwmark,
              cfg->fwmask);
@@ -459,10 +618,28 @@ static int ipt_setup_family(const ff_config_t *cfg, int is_v6, int need_tcp,
         {"-N", "FAKEFLOW_D", NULL},
         {"-N", "FAKEFLOW_R", NULL},
         {"-I", "PREROUTING", "-j", "FAKEFLOW_S", NULL},
-        {"-I", "POSTROUTING", "-j", "FAKEFLOW_D", NULL},
     };
     for (i = 0; i < sizeof(init_seq) / sizeof(init_seq[0]); i++) {
         if (ipt_run(bin, init_seq[i], 0) < 0) {
+            goto fail;
+        }
+    }
+    if (cfg->has_mac_rule) {
+        /* Hook FORWARD while skb->dev is still LAN Ethernet so -m mac and
+         * NFQA_HWADDR work even when oif is L3 (e.g. PPPoE). */
+        char *const fwd[] = {"-I", "FORWARD", "-j", "FAKEFLOW_D", NULL};
+        if (ipt_run(bin, fwd, 0) < 0) {
+            goto fail;
+        }
+        if (!mac_only) {
+            char *const out[] = {"-I", "OUTPUT", "-j", "FAKEFLOW_D", NULL};
+            if (ipt_run(bin, out, 0) < 0) {
+                goto fail;
+            }
+        }
+    } else {
+        char *const post[] = {"-I", "POSTROUTING", "-j", "FAKEFLOW_D", NULL};
+        if (ipt_run(bin, post, 0) < 0) {
             goto fail;
         }
     }
@@ -479,12 +656,17 @@ static int ipt_setup_family(const ff_config_t *cfg, int is_v6, int need_tcp,
     }
 
     for (i = 0; i < priv_cnt; i++) {
-        char *const s[] = {"-A", "FAKEFLOW_S", "-s", (char *) priv[i],
-                           "-j", "RETURN",     NULL};
         char *const d[] = {"-A", "FAKEFLOW_D", "-d", (char *) priv[i],
                            "-j", "RETURN",     NULL};
-        if (ipt_run(bin, s, 0) < 0 || ipt_run(bin, d, 0) < 0) {
+        if (ipt_run(bin, d, 0) < 0) {
             goto fail;
+        }
+        if (!mac_only) {
+            char *const s[] = {"-A", "FAKEFLOW_S", "-s", (char *) priv[i],
+                               "-j", "RETURN",     NULL};
+            if (ipt_run(bin, s, 0) < 0) {
+                goto fail;
+            }
         }
     }
 
@@ -610,22 +792,84 @@ static int ipt_setup_family(const ff_config_t *cfg, int is_v6, int need_tcp,
         }
     }
 
-    if (cfg->all_ifaces) {
-        char *const s[] = {"-A", "FAKEFLOW_S", "-j", "FAKEFLOW_R", NULL};
-        char *const d[] = {"-A", "FAKEFLOW_D", "-j", "FAKEFLOW_R", NULL};
-        if (ipt_run(bin, s, 0) < 0 || ipt_run(bin, d, 0) < 0) {
-            goto fail;
-        }
-    } else {
-        for (i = 0; i < cfg->iface_cnt; i++) {
-            char *const s[] = {
-                "-A", "FAKEFLOW_S", "-i", (char *) cfg->ifaces[i],
-                "-j", "FAKEFLOW_R", NULL};
-            char *const d[] = {
-                "-A", "FAKEFLOW_D", "-o", (char *) cfg->ifaces[i],
-                "-j", "FAKEFLOW_R", NULL};
-            if (ipt_run(bin, s, 0) < 0 || ipt_run(bin, d, 0) < 0) {
+    if (!mac_only) {
+        if (cfg->all_ifaces) {
+            char *const s[] = {"-A", "FAKEFLOW_S", "-j", "FAKEFLOW_R", NULL};
+            if (ipt_run(bin, s, 0) < 0) {
                 goto fail;
+            }
+        } else {
+            for (i = 0; i < cfg->iface_cnt; i++) {
+                char *const s[] = {
+                    "-A", "FAKEFLOW_S", "-i", (char *) cfg->ifaces[i],
+                    "-j", "FAKEFLOW_R", NULL};
+                if (ipt_run(bin, s, 0) < 0) {
+                    goto fail;
+                }
+            }
+        }
+    }
+
+    int use_xt_mac = mac_only;
+    if (use_xt_mac) {
+        for (j = 0; j < kmac_cnt && use_xt_mac; j++) {
+            char mstr[24];
+            snprintf(mstr, sizeof(mstr), "%02x:%02x:%02x:%02x:%02x:%02x",
+                     kmacs[j][0], kmacs[j][1], kmacs[j][2], kmacs[j][3],
+                     kmacs[j][4], kmacs[j][5]);
+            if (cfg->all_ifaces) {
+                char *const d[] = {"-A",  "FAKEFLOW_D",   "-m",
+                                   "mac", "--mac-source", mstr,
+                                   "-j",  "FAKEFLOW_R",   NULL};
+                if (ipt_run(bin, d, j == 0 ? 1 : 0) < 0) {
+                    if (j == 0) {
+                        FF_WARN("xt_mac unavailable, filtering MAC in "
+                                "userspace");
+                        use_xt_mac = 0;
+                    } else {
+                        goto fail;
+                    }
+                }
+            } else {
+                for (i = 0; i < cfg->iface_cnt; i++) {
+                    char *const d[] = {"-A",
+                                       "FAKEFLOW_D",
+                                       "-o",
+                                       (char *) cfg->ifaces[i],
+                                       "-m",
+                                       "mac",
+                                       "--mac-source",
+                                       mstr,
+                                       "-j",
+                                       "FAKEFLOW_R",
+                                       NULL};
+                    if (ipt_run(bin, d, (j == 0 && i == 0) ? 1 : 0) < 0) {
+                        if (j == 0 && i == 0) {
+                            FF_WARN("xt_mac unavailable, filtering MAC in "
+                                    "userspace");
+                            use_xt_mac = 0;
+                            break;
+                        }
+                        goto fail;
+                    }
+                }
+            }
+        }
+    }
+    if (!use_xt_mac) {
+        if (cfg->all_ifaces) {
+            char *const d[] = {"-A", "FAKEFLOW_D", "-j", "FAKEFLOW_R", NULL};
+            if (ipt_run(bin, d, 0) < 0) {
+                goto fail;
+            }
+        } else {
+            for (i = 0; i < cfg->iface_cnt; i++) {
+                char *const d[] = {
+                    "-A", "FAKEFLOW_D", "-o", (char *) cfg->ifaces[i],
+                    "-j", "FAKEFLOW_R", NULL};
+                if (ipt_run(bin, d, 0) < 0) {
+                    goto fail;
+                }
             }
         }
     }

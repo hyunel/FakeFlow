@@ -272,16 +272,30 @@ static void log_action(const char *tag, const ff_pkt_meta_t *m,
     }
 }
 
+static void fill_src_mac(int has_hw_mac, const uint8_t hw_mac[6],
+                         ff_match_ctx_t *mctx)
+{
+    if (has_hw_mac) {
+        memcpy(mctx->mac, hw_mac, 6);
+        mctx->has_mac = 1;
+    }
+}
+
 static int handle_tcp(struct sockaddr_ll *sll, uint8_t *pkt_data,
                       size_t pkt_len, ff_pkt_meta_t *m, int *modified,
                       ff_rawsend_accept_fn accept_now, void *accept_arg)
 {
     int is_in_pkt = (sll->sll_pkttype == PACKET_HOST);
     int is_out_pkt = (sll->sll_pkttype == PACKET_OUTGOING);
+    int has_src_mac = (is_out_pkt && sll->sll_halen == 6);
+    uint8_t src_mac[6];
     struct tcphdr *tcph = m->tcph;
     ff_flow_key_t fkey;
     ff_flow_entry_t *flow;
 
+    if (has_src_mac) {
+        memcpy(src_mac, sll->sll_addr, 6);
+    }
     sll->sll_pkttype = 0;
 
     /* Fast path: pure ACK / FIN / RST never triggers injection; skip flow
@@ -373,6 +387,7 @@ static int handle_tcp(struct sockaddr_ll *sll, uint8_t *pkt_data,
             mctx.dst_ip = m->src_ip;
             mctx.src_port = m->dport;
             mctx.dst_port = m->sport;
+            fill_src_mac(has_src_mac, src_mac, &mctx);
 
             ff_rule_eval(&g_ctx.cfg, &mctx, FF_PHASE_HANDSHAKE, &dec);
             if (!dec.matched) {
@@ -431,12 +446,15 @@ static int handle_tcp(struct sockaddr_ll *sll, uint8_t *pkt_data,
     mctx.dst_ip = m->dst_ip;
     mctx.src_port = m->sport;
     mctx.dst_port = m->dport;
+    fill_src_mac(has_src_mac, src_mac, &mctx);
     mctx.has_l7 = 1;
     ff_proto_detect(FF_L4_TCP, m->payload, m->payload_len, &mctx.l7);
 
     ff_rule_eval(&g_ctx.cfg, &mctx, FF_PHASE_PAYLOAD, &dec);
     if (!dec.matched || dec.action == FF_ACTION_BYPASS) {
-        flow->state = FF_FLOW_BYPASSED;
+        if (dec.matched || is_out_pkt) {
+            flow->state = FF_FLOW_BYPASSED;
+        }
         FF_DBG("[TCP-BYPASS] proto=%s domain=%s",
                ff_proto_to_name(mctx.l7.proto), mctx.l7.domain);
         return NF_ACCEPT;
@@ -479,6 +497,8 @@ static int handle_udp(struct sockaddr_ll *sll, ff_pkt_meta_t *m)
 {
     int is_in_pkt = (sll->sll_pkttype == PACKET_HOST);
     int is_out_pkt = (sll->sll_pkttype == PACKET_OUTGOING);
+    int has_src_mac = (is_out_pkt && sll->sll_halen == 6);
+    uint8_t src_mac[6];
     struct udphdr *udph = m->udph;
     ff_flow_key_t fkey;
     ff_flow_entry_t *flow;
@@ -486,6 +506,9 @@ static int handle_udp(struct sockaddr_ll *sll, ff_pkt_meta_t *m)
 
     if (!is_in_pkt && !is_out_pkt) {
         return NF_ACCEPT;
+    }
+    if (has_src_mac) {
+        memcpy(src_mac, sll->sll_addr, 6);
     }
     sll->sll_pkttype = 0;
     l7.proto = FF_PROTO_NONE;
@@ -508,13 +531,16 @@ static int handle_udp(struct sockaddr_ll *sll, ff_pkt_meta_t *m)
         mctx.dst_ip = m->dst_ip;
         mctx.src_port = m->sport;
         mctx.dst_port = m->dport;
+        fill_src_mac(has_src_mac, src_mac, &mctx);
         mctx.has_l7 = 1;
         ff_proto_detect(FF_L4_UDP, m->payload, m->payload_len, &mctx.l7);
         l7 = mctx.l7;
 
         ff_rule_eval(&g_ctx.cfg, &mctx, FF_PHASE_PAYLOAD, &dec);
         if (!dec.matched || dec.action == FF_ACTION_BYPASS) {
-            flow->state = FF_FLOW_BYPASSED;
+            if (dec.matched || is_out_pkt) {
+                flow->state = FF_FLOW_BYPASSED;
+            }
             FF_DBG("[UDP-BYPASS] proto=%s", ff_proto_to_name(l7.proto));
             return NF_ACCEPT;
         }

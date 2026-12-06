@@ -34,6 +34,7 @@
 #define FF_MAX_DECOYS      32
 #define FF_MAX_RULES       64
 #define FF_MAX_CIDRS       32
+#define FF_MAX_MACS        16
 #define FF_MAX_PORTS       32
 #define FF_MAX_DOMAINS     32
 #define FF_MAX_RULE_DECOYS 16
@@ -125,6 +126,11 @@ typedef struct {
 } ff_cidr_t;
 
 typedef struct {
+    uint8_t addr[6];
+    int negate;
+} ff_mac_t;
+
+typedef struct {
     uint16_t min;
     uint16_t max;
     int negate;
@@ -158,6 +164,9 @@ typedef struct {
     size_t dst_ip_cnt;
     ff_cidr_t any_ips[FF_MAX_CIDRS];
     size_t any_ip_cnt;
+
+    ff_mac_t macs[FF_MAX_MACS];
+    size_t mac_cnt;
 
     ff_port_range_t src_ports[FF_MAX_PORTS];
     size_t src_port_cnt;
@@ -202,6 +211,7 @@ typedef struct {
 
     ff_rule_t rules[FF_MAX_RULES];
     size_t rule_cnt;
+    int has_mac_rule;
 } ff_config_t;
 
 typedef struct {

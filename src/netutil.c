@@ -190,6 +190,54 @@ int ff_net_parse_host(const char *str, ff_cidr_t *arr, size_t *cnt,
     return added ? 0 : -1;
 }
 
+int ff_net_parse_mac(const char *str, ff_mac_t *out)
+{
+    const char *p = str;
+    int i;
+
+    if (!str || !out) {
+        return -1;
+    }
+    memset(out, 0, sizeof(*out));
+
+    while (*p && isspace((unsigned char) *p)) {
+        p++;
+    }
+    if (*p == '!') {
+        out->negate = 1;
+        p++;
+    }
+    for (i = 0; i < 6; i++) {
+        unsigned int val = 0;
+        int d;
+        for (d = 0; d < 2; d++) {
+            unsigned char c = (unsigned char) *p++;
+            unsigned int nib;
+            if (c >= '0' && c <= '9') {
+                nib = (unsigned int) (c - '0');
+            } else if (c >= 'a' && c <= 'f') {
+                nib = (unsigned int) (c - 'a' + 10);
+            } else if (c >= 'A' && c <= 'F') {
+                nib = (unsigned int) (c - 'A' + 10);
+            } else {
+                return -1;
+            }
+            val = (val << 4) | nib;
+        }
+        out->addr[i] = (uint8_t) val;
+        if (i < 5) {
+            if (*p != ':' && *p != '-') {
+                return -1;
+            }
+            p++;
+        }
+    }
+    while (*p && isspace((unsigned char) *p)) {
+        p++;
+    }
+    return *p == '\0' ? 0 : -1;
+}
+
 int ff_net_ip_is_private(const ff_ip_t *ip)
 {
     if (ip->family == AF_INET) {
@@ -342,6 +390,35 @@ int ff_net_cidr_list_match(const ff_ip_t *ip, const ff_cidr_t *list,
         }
     }
 
+    return has_positive ? matched_positive : 1;
+}
+
+int ff_net_mac_list_match(const uint8_t mac[6], int has_mac,
+                          const ff_mac_t *list, size_t cnt)
+{
+    int has_positive = 0;
+    int matched_positive = 0;
+    size_t i;
+
+    if (cnt == 0) {
+        return 1;
+    }
+    if (!has_mac) {
+        return 0;
+    }
+    for (i = 0; i < cnt; i++) {
+        int m = memcmp(mac, list[i].addr, 6) == 0;
+        if (list[i].negate) {
+            if (m) {
+                return 0;
+            }
+        } else {
+            has_positive = 1;
+            if (m) {
+                matched_positive = 1;
+            }
+        }
+    }
     return has_positive ? matched_positive : 1;
 }
 

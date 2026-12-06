@@ -263,6 +263,30 @@ static int parse_match_obj(const ff_jval_t *m, ff_rule_t *r, const char *src)
             if (parse_host_jval(v, r->any_ips, &r->any_ip_cnt, FF_MAX_CIDRS,
                                 src) < 0)
                 return -1;
+        } else if (strcmp(k, "mac") == 0) {
+            if (v->type == FF_J_STR) {
+                if (r->mac_cnt >= FF_MAX_MACS ||
+                    ff_net_parse_mac(v->sval, &r->macs[r->mac_cnt]) < 0) {
+                    FF_ERR("%s:%d: invalid mac '%s'", src, v->line, v->sval);
+                    return -1;
+                }
+                r->mac_cnt++;
+            } else if (v->type == FF_J_ARR) {
+                for (j = 0; j < v->len; j++) {
+                    if (v->items[j]->type != FF_J_STR ||
+                        r->mac_cnt >= FF_MAX_MACS ||
+                        ff_net_parse_mac(v->items[j]->sval,
+                                         &r->macs[r->mac_cnt]) < 0) {
+                        FF_ERR("%s:%d: invalid mac entry", src,
+                               v->items[j]->line);
+                        return -1;
+                    }
+                    r->mac_cnt++;
+                }
+            } else {
+                FF_ERR("%s:%d: 'mac' must be string or array", src, v->line);
+                return -1;
+            }
         } else if (strcmp(k, "src_port") == 0) {
             if (parse_port_jval(v, r->src_ports, &r->src_port_cnt,
                                 FF_MAX_PORTS, src) < 0)
@@ -647,6 +671,9 @@ int ff_config_load_string(const char *text, const char *source_name,
         if (parse_rule_obj(rules_val->items[i], i, cfg, groups, group_cnt,
                            source_name) < 0) {
             goto fail;
+        }
+        if (cfg->rules[cfg->rule_cnt - 1].mac_cnt > 0) {
+            cfg->has_mac_rule = 1;
         }
     }
 

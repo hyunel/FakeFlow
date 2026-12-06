@@ -27,6 +27,7 @@
 int ff_net_parse_cidr(const char *str, ff_cidr_t *out);
 int ff_net_parse_host(const char *str, ff_cidr_t *arr, size_t *cnt,
                       size_t max_cnt);
+int ff_net_parse_mac(const char *str, ff_mac_t *out);
 int ff_net_parse_port_range(const char *str, ff_port_range_t *out);
 int ff_net_ip_is_private(const ff_ip_t *ip);
 void ff_net_ip_to_str(const ff_ip_t *ip, char buf[INET6_ADDRSTRLEN]);
@@ -34,6 +35,8 @@ int ff_net_ip_equal(const ff_ip_t *a, const ff_ip_t *b);
 int ff_net_cidr_match(const ff_ip_t *ip, const ff_cidr_t *cidr);
 int ff_net_cidr_list_match(const ff_ip_t *ip, const ff_cidr_t *list,
                            size_t cnt);
+int ff_net_mac_list_match(const uint8_t mac[6], int has_mac,
+                          const ff_mac_t *list, size_t cnt);
 int ff_net_port_list_match(uint16_t port, const ff_port_range_t *list,
                            size_t cnt);
 int ff_net_domain_match(const char *host, const char *pattern);
