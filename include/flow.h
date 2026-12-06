@@ -26,8 +26,8 @@
 
 typedef enum {
     FF_FLOW_NEW = 0,
-    FF_FLOW_OBFUSCATED = 1,
-    FF_FLOW_BYPASSED = 2
+    FF_FLOW_INJECTED = 1,
+    FF_FLOW_SKIPPED = 2
 } ff_flow_state_t;
 
 typedef struct {
@@ -42,6 +42,11 @@ typedef struct {
     int in_use;
     ff_flow_key_t key;
     ff_flow_state_t state;
+    ff_dir_t direction;
+    ff_ip_t cli_ip;
+    ff_ip_t srv_ip;
+    uint16_t cli_port;
+    uint16_t srv_port;
     int rule_idx;
     int decoy_idx;
     uint32_t decoys_sent;
@@ -50,8 +55,13 @@ typedef struct {
 
 int ff_flow_setup(void);
 void ff_flow_cleanup(void);
-void ff_flow_peer_put(const ff_ip_t *ip, const uint8_t hwaddr[8]);
-int ff_flow_peer_get(const ff_ip_t *ip, uint8_t hwaddr_out[8]);
+
+/* WAN remote IP -> upstream next-hop L2 address cache */
+void ff_flow_peer_put(const ff_ip_t *ip, const uint8_t hwaddr[8],
+                      uint8_t halen);
+int ff_flow_peer_get(const ff_ip_t *ip, uint8_t hwaddr_out[8],
+                     uint8_t *halen_out);
+
 void ff_flow_make_key(uint8_t l4_proto, const ff_ip_t *src_ip, uint16_t sport,
                       const ff_ip_t *dst_ip, uint16_t dport,
                       ff_flow_key_t *out);

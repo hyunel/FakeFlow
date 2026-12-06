@@ -27,7 +27,7 @@
 
 #define PEER_BUCKETS 512
 #define PEER_WAY     4
-#define FLOW_BUCKETS 1024
+#define FLOW_BUCKETS 4096
 #define FLOW_WAY     4
 #define FLOW_EXPIRE  120
 
@@ -35,6 +35,7 @@ typedef struct {
     int in_use;
     ff_ip_t ip;
     uint8_t hwaddr[8];
+    uint8_t halen;
     time_t last_seen;
 } peer_entry_t;
 
@@ -102,13 +103,14 @@ void ff_flow_cleanup(void)
     g_flows = NULL;
 }
 
-void ff_flow_peer_put(const ff_ip_t *ip, const uint8_t hwaddr[8])
+void ff_flow_peer_put(const ff_ip_t *ip, const uint8_t hwaddr[8],
+                      uint8_t halen)
 {
     size_t i;
     time_t now;
     peer_entry_t *base, *victim;
 
-    if (!g_peers || !ip) {
+    if (!g_peers || !ip || halen > 8) {
         return;
     }
 
@@ -118,7 +120,11 @@ void ff_flow_peer_put(const ff_ip_t *ip, const uint8_t hwaddr[8])
 
     for (i = 0; i < PEER_WAY; i++) {
         if (base[i].in_use && ff_net_ip_equal(&base[i].ip, ip)) {
-            memcpy(base[i].hwaddr, hwaddr, 8);
+            memset(base[i].hwaddr, 0, 8);
+            if (halen > 0 && hwaddr) {
+                memcpy(base[i].hwaddr, hwaddr, halen);
+            }
+            base[i].halen = halen;
             base[i].last_seen = now;
             return;
         }
@@ -130,11 +136,16 @@ void ff_flow_peer_put(const ff_ip_t *ip, const uint8_t hwaddr[8])
 
     victim->in_use = 1;
     victim->ip = *ip;
-    memcpy(victim->hwaddr, hwaddr, 8);
+    memset(victim->hwaddr, 0, 8);
+    if (halen > 0 && hwaddr) {
+        memcpy(victim->hwaddr, hwaddr, halen);
+    }
+    victim->halen = halen;
     victim->last_seen = now;
 }
 
-int ff_flow_peer_get(const ff_ip_t *ip, uint8_t hwaddr_out[8])
+int ff_flow_peer_get(const ff_ip_t *ip, uint8_t hwaddr_out[8],
+                     uint8_t *halen_out)
 {
     size_t i;
     peer_entry_t *base;
@@ -148,6 +159,9 @@ int ff_flow_peer_get(const ff_ip_t *ip, uint8_t hwaddr_out[8])
         if (base[i].in_use && ff_net_ip_equal(&base[i].ip, ip)) {
             if (hwaddr_out) {
                 memcpy(hwaddr_out, base[i].hwaddr, 8);
+            }
+            if (halen_out) {
+                *halen_out = base[i].halen;
             }
             return 0;
         }
@@ -198,6 +212,17 @@ static size_t bucket_of(const ff_flow_key_t *key)
     return (size_t) (h & (FLOW_BUCKETS - 1));
 }
 
+static void reset_flow_entry(ff_flow_entry_t *e, const ff_flow_key_t *key,
+                             time_t now)
+{
+    memset(e, 0, sizeof(*e));
+    e->in_use = 1;
+    e->key = *key;
+    e->rule_idx = -1;
+    e->decoy_idx = -1;
+    e->last_seen = now;
+}
+
 ff_flow_entry_t *ff_flow_lookup(const ff_flow_key_t *key)
 {
     if (!g_flows || !key) {
@@ -233,12 +258,10 @@ ff_flow_entry_t *ff_flow_get_or_create(const ff_flow_key_t *key)
     for (i = 0; i < FLOW_WAY; i++) {
         if (base[i].in_use && key_equal(&base[i].key, key)) {
             if (now - base[i].last_seen > FLOW_EXPIRE) {
-                base[i].state = FF_FLOW_NEW;
-                base[i].rule_idx = -1;
-                base[i].decoy_idx = -1;
-                base[i].decoys_sent = 0;
+                reset_flow_entry(&base[i], key, now);
+            } else {
+                base[i].last_seen = now;
             }
-            base[i].last_seen = now;
             return &base[i];
         }
         if (!base[i].in_use ||
@@ -247,11 +270,6 @@ ff_flow_entry_t *ff_flow_get_or_create(const ff_flow_key_t *key)
         }
     }
 
-    memset(victim, 0, sizeof(*victim));
-    victim->in_use = 1;
-    victim->key = *key;
-    victim->rule_idx = -1;
-    victim->decoy_idx = -1;
-    victim->last_seen = now;
+    reset_flow_entry(victim, key, now);
     return victim;
 }
