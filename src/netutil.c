@@ -71,6 +71,27 @@ void ff_net_rand_bytes(uint8_t *buf, size_t len)
     }
 }
 
+int ff_net_ifname_valid(const char *name)
+{
+    size_t i, len;
+    if (!name || !name[0] || name[0] == '-' || name[0] == '.') {
+        return 0;
+    }
+    len = strlen(name);
+    if (len >= 16) { /* IFNAMSIZ = 16 */
+        return 0;
+    }
+    for (i = 0; i < len; i++) {
+        unsigned char c = (unsigned char) name[i];
+        if (isalnum(c) || c == '_' || c == '-' || c == '.' || c == ':' ||
+            c == '@' || c == '+' || c == '*') {
+            continue;
+        }
+        return 0;
+    }
+    return 1;
+}
+
 int ff_net_parse_cidr(const char *str, ff_cidr_t *out)
 {
     char buf[128];
@@ -393,6 +414,33 @@ int ff_net_cidr_list_match(const ff_ip_t *ip, const ff_cidr_t *list,
     return has_positive ? matched_positive : 1;
 }
 
+int ff_net_cidr_pair_match(const ff_ip_t *ip1, const ff_ip_t *ip2,
+                           const ff_cidr_t *list, size_t cnt)
+{
+    int has_positive = 0;
+    int matched_positive = 0;
+    size_t i;
+
+    if (cnt == 0) {
+        return 1;
+    }
+    for (i = 0; i < cnt; i++) {
+        int m = ff_net_cidr_match(ip1, &list[i]) ||
+                ff_net_cidr_match(ip2, &list[i]);
+        if (list[i].negate) {
+            if (m) {
+                return 0;
+            }
+        } else {
+            has_positive = 1;
+            if (m) {
+                matched_positive = 1;
+            }
+        }
+    }
+    return has_positive ? matched_positive : 1;
+}
+
 int ff_net_mac_list_match(const uint8_t mac[6], int has_mac,
                           const ff_mac_t *list, size_t cnt)
 {
@@ -447,6 +495,33 @@ int ff_net_port_list_match(uint16_t port, const ff_port_range_t *list,
         }
     }
 
+    return has_positive ? matched_positive : 1;
+}
+
+int ff_net_port_pair_match(uint16_t p1, uint16_t p2,
+                           const ff_port_range_t *list, size_t cnt)
+{
+    int has_positive = 0;
+    int matched_positive = 0;
+    size_t i;
+
+    if (cnt == 0) {
+        return 1;
+    }
+    for (i = 0; i < cnt; i++) {
+        int m = (p1 >= list[i].min && p1 <= list[i].max) ||
+                (p2 >= list[i].min && p2 <= list[i].max);
+        if (list[i].negate) {
+            if (m) {
+                return 0;
+            }
+        } else {
+            has_positive = 1;
+            if (m) {
+                matched_positive = 1;
+            }
+        }
+    }
     return has_positive ? matched_positive : 1;
 }
 
