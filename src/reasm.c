@@ -172,8 +172,8 @@ int ff_reasm_feed(const ff_reasm_key_t *key, uint32_t seq, const uint8_t *data,
         /* Sequence offset relative to base_seq (handles 32-bit wraparound) */
         int32_t diff = (int32_t) (seq - s->base_seq);
         if (diff < 0) {
-            /* Retransmission before base_seq; skip overlap */
-            size_t skip = (size_t) (-diff);
+            /* Retransmission before base_seq; skip overlap safely */
+            size_t skip = (size_t) (uint32_t) (s->base_seq - seq);
             if (skip >= len) {
                 return 1;
             }

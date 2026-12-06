@@ -105,10 +105,14 @@ static void build_plan(const ff_config_t *cfg, fw_plan_t *p)
                   p->need_tcp_in_early || p->need_tcp_in_pay;
     p->need_udp = p->need_udp_out || p->need_udp_in_early ||
                   p->need_udp_in_pay;
-    p->need_in_hook = p->need_tcp_in_pay || p->need_udp_in_early ||
-                      p->need_udp_in_pay;
     p->need_mac_filter = (cfg->mode == FF_MODE_ROUTER &&
                           (cfg->excl_mac_cnt > 0 || cfg->lan_mac_cnt > 0));
+    /* When MAC filtering is active, evaluate inbound UDP / TCP-payload on
+     * POSTROUTING reply packets (after FORWARD ether saddr check) instead of
+     * WAN->LAN ingress hooks where LAN MAC is not yet known. */
+    p->need_in_hook = !p->need_mac_filter &&
+                      (p->need_tcp_in_pay || p->need_udp_in_early ||
+                       p->need_udp_in_pay);
 }
 
 /* ---------------- Dynamic string builder ---------------- */
@@ -219,6 +223,40 @@ static void sb_nft_macs(strbuf_t *sb, const ff_mac_t *list, size_t cnt)
     sb_fmt(sb, " }");
 }
 
+static void sb_nft_excl_sets(strbuf_t *sb, const ff_config_t *cfg)
+{
+    if (cfg->use_ipv4) {
+        sb_fmt(sb, "  set excl_v4 {\n"
+                   "    type ipv4_addr; flags interval; auto-merge;\n"
+                   "    elements = { ");
+        for (size_t i = 0; i < PRIV4_CNT; i++)
+            sb_fmt(sb, "%s%s", i ? ", " : "", PRIV4[i]);
+        for (size_t i = 0; i < cfg->excl_cidr_cnt; i++) {
+            if (cfg->excl_cidrs[i].addr.family == AF_INET) {
+                char cs[64];
+                fmt_cidr(&cfg->excl_cidrs[i], cs);
+                sb_fmt(sb, ", %s", cs);
+            }
+        }
+        sb_fmt(sb, " }\n  }\n");
+    }
+    if (cfg->use_ipv6) {
+        sb_fmt(sb, "  set excl_v6 {\n"
+                   "    type ipv6_addr; flags interval; auto-merge;\n"
+                   "    elements = { ");
+        for (size_t i = 0; i < PRIV6_CNT; i++)
+            sb_fmt(sb, "%s%s", i ? ", " : "", PRIV6[i]);
+        for (size_t i = 0; i < cfg->excl_cidr_cnt; i++) {
+            if (cfg->excl_cidrs[i].addr.family == AF_INET6) {
+                char cs[64];
+                fmt_cidr(&cfg->excl_cidrs[i], cs);
+                sb_fmt(sb, ", %s", cs);
+            }
+        }
+        sb_fmt(sb, " }\n  }\n");
+    }
+}
+
 static void sb_nft_common_filters(strbuf_t *sb, const ff_config_t *cfg,
                                   const fw_plan_t *p, const char *adir)
 {
@@ -231,32 +269,10 @@ static void sb_nft_common_filters(strbuf_t *sb, const ff_config_t *cfg,
     sb_fmt(sb, "    ct mark and 0x%" PRIx32 " != 0 return;\n",
            cfg->ctmark_done);
 
-    if (cfg->use_ipv4) {
-        sb_fmt(sb, "    ip %s { ", adir);
-        for (size_t i = 0; i < PRIV4_CNT; i++)
-            sb_fmt(sb, "%s%s", i ? ", " : "", PRIV4[i]);
-        for (size_t i = 0; i < cfg->excl_cidr_cnt; i++) {
-            if (cfg->excl_cidrs[i].addr.family == AF_INET) {
-                char cs[64];
-                fmt_cidr(&cfg->excl_cidrs[i], cs);
-                sb_fmt(sb, ", %s", cs);
-            }
-        }
-        sb_fmt(sb, " } return;\n");
-    }
-    if (cfg->use_ipv6) {
-        sb_fmt(sb, "    ip6 %s { ", adir);
-        for (size_t i = 0; i < PRIV6_CNT; i++)
-            sb_fmt(sb, "%s%s", i ? ", " : "", PRIV6[i]);
-        for (size_t i = 0; i < cfg->excl_cidr_cnt; i++) {
-            if (cfg->excl_cidrs[i].addr.family == AF_INET6) {
-                char cs[64];
-                fmt_cidr(&cfg->excl_cidrs[i], cs);
-                sb_fmt(sb, ", %s", cs);
-            }
-        }
-        sb_fmt(sb, " } return;\n");
-    }
+    if (cfg->use_ipv4)
+        sb_fmt(sb, "    ip %s @excl_v4 return;\n", adir);
+    if (cfg->use_ipv6)
+        sb_fmt(sb, "    ip6 %s @excl_v6 return;\n", adir);
 
     if (cfg->excl_port_cnt > 0) {
         if (p->need_tcp) {
@@ -315,6 +331,7 @@ static int try_nft_setup(const ff_config_t *cfg, const fw_plan_t *p)
     sb_fmt(&sb, "table inet fakeflow\n"
                 "delete table inet fakeflow\n"
                 "table inet fakeflow {\n");
+    sb_nft_excl_sets(&sb, cfg);
 
     /* 1. raw OUTPUT: exempt injected packets from conntrack & NAT */
     sb_fmt(&sb,
@@ -380,10 +397,15 @@ static int try_nft_setup(const ff_config_t *cfg, const fw_plan_t *p)
                    "  chain out_skip {\n"
                    "    type filter hook output priority filter + 5; "
                    "policy accept;\n"
-                   "    meta mark and 0x%" PRIx32 " != 0x%" PRIx32
-                   " ct mark set ct mark or 0x%" PRIx32 ";\n"
-                   "  }\n",
+                   "    meta mark and 0x%" PRIx32 " == 0x%" PRIx32 " return;\n"
+                   "    ct mark and 0x%" PRIx32 " != 0 return;\n",
                    cfg->fwmask, cfg->fwmark, cfg->ctmark_done);
+            sb_nft_iface_jump(&sb, cfg, "oifname", "ff_out_mark");
+            sb_fmt(&sb,
+                   "  }\n  chain ff_out_mark {\n"
+                   "    ct mark set ct mark or 0x%" PRIx32 ";\n"
+                   "  }\n",
+                   cfg->ctmark_done);
         }
     }
 
@@ -400,31 +422,34 @@ static int try_nft_setup(const ff_config_t *cfg, const fw_plan_t *p)
         sb_fmt(&sb,
                "    ct direction original tcp flags & (syn | ack | fin | rst) "
                "== syn tcp option fastopen exists queue num %" PRIu32
-               " bypass;\n",
-               cfg->nfq_num);
-    }
-    if (p->need_tcp_out_pay) {
-        sb_fmt(&sb,
+               " bypass;\n"
                "    ct direction original tcp flags & (syn | fin | rst) == 0 "
                "ct original packets 2-%d queue num %" PRIu32 " bypass;\n",
-               cfg->inspect_packets, cfg->nfq_num);
-    } else if (p->need_tcp_out_early) {
-        sb_fmt(&sb,
-               "    ct direction original tcp flags & (syn | fin | rst) == 0 "
-               "ct original packets 2 queue num %" PRIu32 " bypass;\n",
-               cfg->nfq_num);
+               cfg->nfq_num, cfg->inspect_packets, cfg->nfq_num);
     }
     if (p->need_tcp_in_early) {
         sb_fmt(&sb,
                "    ct direction reply tcp flags & (syn | ack | fin | rst) == "
-               "(syn | ack) ct reply packets 1 queue num %" PRIu32
+               "(syn | ack) ct reply packets 1-2 queue num %" PRIu32
                " bypass;\n",
                cfg->nfq_num);
+    }
+    if (p->need_mac_filter && p->need_tcp_in_pay) {
+        sb_fmt(&sb,
+               "    ct direction reply tcp flags & (syn | fin | rst) == 0 "
+               "ct reply packets 2-%d queue num %" PRIu32 " bypass;\n",
+               cfg->inspect_packets, cfg->nfq_num);
     }
     if (p->need_udp_out) {
         sb_fmt(&sb,
                "    ct direction original meta l4proto udp "
                "ct original packets 1-%d queue num %" PRIu32 " bypass;\n",
+               cfg->inspect_packets, cfg->nfq_num);
+    }
+    if (p->need_mac_filter && (p->need_udp_in_early || p->need_udp_in_pay)) {
+        sb_fmt(&sb,
+               "    ct direction reply meta l4proto udp "
+               "ct reply packets 1-%d queue num %" PRIu32 " bypass;\n",
                cfg->inspect_packets, cfg->nfq_num);
     }
     sb_fmt(&sb, "  }\n");
@@ -519,6 +544,7 @@ static void ipt_cleanup_family(int is_v6)
         {"-F", "FF_FWD_MAC", NULL},
         {"-F", "FF_MAC_CHK", NULL},
         {"-F", "FF_OUT_SKIP", NULL},
+        {"-F", "FF_OUT_MARK", NULL},
         {"-F", "FF_POST_Q", NULL},
         {"-F", "FF_POST_D", NULL},
         {"-F", "FF_IN_Q", NULL},
@@ -531,6 +557,7 @@ static void ipt_cleanup_family(int is_v6)
         {"-X", "FF_FWD_MAC", NULL},
         {"-X", "FF_MAC_CHK", NULL},
         {"-X", "FF_OUT_SKIP", NULL},
+        {"-X", "FF_OUT_MARK", NULL},
         {"-X", "FF_POST_Q", NULL},
         {"-X", "FF_POST_D", NULL},
         {"-X", "FF_IN_Q", NULL},
@@ -731,14 +758,25 @@ static int ipt_setup_family(const ff_config_t *cfg, const fw_plan_t *p,
             char *const dn[] = {"-A",          "FF_MAC_CHK", "-j", "CONNMARK",
                                 "--set-xmark", cm_done,      NULL};
             char *const o1[] = {"-N", "FF_OUT_SKIP", NULL};
-            char *const o2[] = {"-I", "OUTPUT", "-j", "FF_OUT_SKIP", NULL};
-            char *const o3[] = {"-A",       "FF_OUT_SKIP", "-m",    "mark",
-                                "!",        "--mark",      fwm,     "-j",
-                                "CONNMARK", "--set-xmark", cm_done, NULL};
+            char *const o2[] = {"-N", "FF_OUT_MARK", NULL};
+            char *const o3[] = {"-I", "OUTPUT", "-j", "FF_OUT_SKIP", NULL};
+            char *const o4[] = {"-A",   "FF_OUT_SKIP", "-m",
+                                "mark", "--mark",      fwm,
+                                "-j",   "RETURN",      NULL};
+            char *const o5[] = {"-A",       "FF_OUT_SKIP", "-m",
+                                "connmark", "--mark",      cm_done,
+                                "-j",       "RETURN",      NULL};
+            char *const o6[] = {"-A",          "FF_OUT_MARK", "-j", "CONNMARK",
+                                "--set-xmark", cm_done,       NULL};
             if (ipt_run_tbl(bin, "mangle", dn, 0) < 0 ||
                 ipt_run_tbl(bin, "mangle", o1, 0) < 0 ||
                 ipt_run_tbl(bin, "mangle", o2, 0) < 0 ||
-                ipt_run_tbl(bin, "mangle", o3, 0) < 0)
+                ipt_run_tbl(bin, "mangle", o3, 0) < 0 ||
+                ipt_run_tbl(bin, "mangle", o4, 0) < 0 ||
+                ipt_run_tbl(bin, "mangle", o5, 0) < 0 ||
+                ipt_run_tbl(bin, "mangle", o6, 0) < 0 ||
+                ipt_iface_jump(bin, "FF_OUT_SKIP", cfg, "-o", "FF_OUT_MARK") <
+                    0)
                 goto fail;
         }
     }
@@ -783,33 +821,27 @@ static int ipt_setup_family(const ff_config_t *cfg, const fw_plan_t *p,
         goto fail;
 
     if (p->need_tcp_out_pay || p->need_tcp_out_early) {
-        const char *cb_rng = p->need_tcp_out_pay ? tcp_cb : "2:2";
-        char *const r[] = {"-A",
-                           "FF_POST_D",
-                           "-p",
-                           "tcp",
-                           "-m",
-                           "conntrack",
-                           "--ctdir",
-                           "ORIGINAL",
-                           "--tcp-flags",
-                           "SYN,FIN,RST",
-                           "NONE",
-                           "-m",
-                           "connbytes",
-                           "--connbytes",
-                           (char *) cb_rng,
-                           "--connbytes-dir",
-                           "original",
-                           "--connbytes-mode",
-                           "packets",
-                           "-j",
-                           "NFQUEUE",
-                           "--queue-bypass",
-                           "--queue-num",
-                           nfq,
+        char *const syn[] = {
+            "-A",          "FF_POST_D",       "-p",          "tcp",
+            "-m",          "conntrack",       "--ctdir",     "ORIGINAL",
+            "--tcp-flags", "SYN,ACK,FIN,RST", "SYN",         "-j",
+            "NFQUEUE",     "--queue-bypass",  "--queue-num", nfq,
+            NULL};
+        char *const r[] = {"-A",          "FF_POST_D",
+                           "-p",          "tcp",
+                           "-m",          "conntrack",
+                           "--ctdir",     "ORIGINAL",
+                           "--tcp-flags", "SYN,FIN,RST",
+                           "NONE",        "-m",
+                           "connbytes",   "--connbytes",
+                           tcp_cb,        "--connbytes-dir",
+                           "original",    "--connbytes-mode",
+                           "packets",     "-j",
+                           "NFQUEUE",     "--queue-bypass",
+                           "--queue-num", nfq,
                            NULL};
-        if (ipt_run_tbl(bin, "mangle", r, 0) < 0)
+        if (ipt_run_tbl(bin, "mangle", syn, 0) < 0 ||
+            ipt_run_tbl(bin, "mangle", r, 0) < 0)
             goto fail;
     }
     if (p->need_tcp_in_early) {
@@ -820,7 +852,24 @@ static int ipt_setup_family(const ff_config_t *cfg, const fw_plan_t *p,
                            "--tcp-flags", "SYN,ACK,FIN,RST",
                            "SYN,ACK",     "-m",
                            "connbytes",   "--connbytes",
-                           "1:1",         "--connbytes-dir",
+                           "1:2",         "--connbytes-dir",
+                           "reply",       "--connbytes-mode",
+                           "packets",     "-j",
+                           "NFQUEUE",     "--queue-bypass",
+                           "--queue-num", nfq,
+                           NULL};
+        if (ipt_run_tbl(bin, "mangle", r, 0) < 0)
+            goto fail;
+    }
+    if (p->need_mac_filter && p->need_tcp_in_pay) {
+        char *const r[] = {"-A",          "FF_POST_D",
+                           "-p",          "tcp",
+                           "-m",          "conntrack",
+                           "--ctdir",     "REPLY",
+                           "--tcp-flags", "SYN,FIN,RST",
+                           "NONE",        "-m",
+                           "connbytes",   "--connbytes",
+                           tcp_cb,        "--connbytes-dir",
                            "reply",       "--connbytes-mode",
                            "packets",     "-j",
                            "NFQUEUE",     "--queue-bypass",
@@ -855,9 +904,40 @@ static int ipt_setup_family(const ff_config_t *cfg, const fw_plan_t *p,
         if (ipt_run_tbl(bin, "mangle", r, 0) < 0)
             goto fail;
     }
+    if (p->need_udp_in_early || p->need_udp_in_pay) {
+        /* Under iptables, always queue inbound UDP on POSTROUTING reply
+         * (after filter and service response) to avoid scan reflection and
+         * filter ACCEPT shadowing. */
+        char *const r[] = {"-A",
+                           "FF_POST_D",
+                           "-p",
+                           "udp",
+                           "-m",
+                           "conntrack",
+                           "--ctdir",
+                           "REPLY",
+                           "-m",
+                           "connbytes",
+                           "--connbytes",
+                           udp_cb,
+                           "--connbytes-dir",
+                           "reply",
+                           "--connbytes-mode",
+                           "packets",
+                           "-j",
+                           "NFQUEUE",
+                           "--queue-bypass",
+                           "--queue-num",
+                           nfq,
+                           NULL};
+        if (ipt_run_tbl(bin, "mangle", r, 0) < 0)
+            goto fail;
+    }
 
-    /* 4. Optional inbound payload queue */
-    if (p->need_in_hook) {
+    /* 4. Optional inbound TCP payload queue (mangle INPUT/FORWARD with
+     * --ctstate ESTABLISHED so blocked scans never match and filter ACCEPT
+     * rules cannot shadow us) */
+    if (p->need_in_hook && p->need_tcp_in_pay) {
         char *const i_init[][6] = {
             {"-N", "FF_IN_Q", NULL},
             {"-N", "FF_IN_D", NULL},
@@ -896,50 +976,22 @@ static int ipt_setup_family(const ff_config_t *cfg, const fw_plan_t *p,
             ipt_iface_jump(bin, "FF_IN_Q", cfg, "-i", "FF_IN_D") < 0)
             goto fail;
 
-        if (p->need_tcp_in_pay) {
-            char *const r[] = {"-A",          "FF_IN_D",
-                               "-p",          "tcp",
-                               "-m",          "conntrack",
-                               "--ctstate",   "ESTABLISHED",
-                               "--ctdir",     "ORIGINAL",
-                               "--tcp-flags", "SYN,FIN,RST",
-                               "NONE",        "-m",
-                               "connbytes",   "--connbytes",
-                               tcp_cb,        "--connbytes-dir",
-                               "original",    "--connbytes-mode",
-                               "packets",     "-j",
-                               "NFQUEUE",     "--queue-bypass",
-                               "--queue-num", nfq,
-                               NULL};
-            if (ipt_run_tbl(bin, "mangle", r, 0) < 0)
-                goto fail;
-        }
-        if (p->need_udp_in_early || p->need_udp_in_pay) {
-            char *const r[] = {"-A",
-                               "FF_IN_D",
-                               "-p",
-                               "udp",
-                               "-m",
-                               "conntrack",
-                               "--ctdir",
-                               "ORIGINAL",
-                               "-m",
-                               "connbytes",
-                               "--connbytes",
-                               udp_cb,
-                               "--connbytes-dir",
-                               "original",
-                               "--connbytes-mode",
-                               "packets",
-                               "-j",
-                               "NFQUEUE",
-                               "--queue-bypass",
-                               "--queue-num",
-                               nfq,
-                               NULL};
-            if (ipt_run_tbl(bin, "mangle", r, 0) < 0)
-                goto fail;
-        }
+        char *const r[] = {"-A",          "FF_IN_D",
+                           "-p",          "tcp",
+                           "-m",          "conntrack",
+                           "--ctstate",   "ESTABLISHED",
+                           "--ctdir",     "ORIGINAL",
+                           "--tcp-flags", "SYN,FIN,RST",
+                           "NONE",        "-m",
+                           "connbytes",   "--connbytes",
+                           tcp_cb,        "--connbytes-dir",
+                           "original",    "--connbytes-mode",
+                           "packets",     "-j",
+                           "NFQUEUE",     "--queue-bypass",
+                           "--queue-num", nfq,
+                           NULL};
+        if (ipt_run_tbl(bin, "mangle", r, 0) < 0)
+            goto fail;
     }
 
     return 0;

@@ -222,7 +222,12 @@ static int raw_send_buf(int wan_ifindex, const ff_ip_t *src_ip,
     return -1;
 }
 
-/* Fallback for iptables pre-SNAT mangle POSTROUTING on IPv4 UDP packet 1 */
+/*
+ * Fallback for legacy iptables mangle POSTROUTING on outbound IPv4 UDP
+ * packet 1 (before MASQUERADE runs). Only resolves primary WAN IPv4; if
+ * MASQUERADE remaps the source port or custom SNAT changes the IP, prefer
+ * nftables (srcnat + 10).
+ */
 static int get_iface_ipv4(int ifindex, struct in_addr *out)
 {
     static int cached_if = -1;
@@ -626,7 +631,7 @@ static void handle_udp(ff_nfq_pkt_t *pkt, ff_pkt_meta_t *m, int is_egress,
         }
     }
 
-    /* Payload L7 stage (includes RFC 9001 QUIC Initial SNI decryption) */
+    /* Payload L7 stage */
     mctx.has_l7 = 1;
     ff_proto_detect(FF_L4_UDP, m->payload, m->payload_len, &mctx.l7);
     ff_rule_eval_payload(&g_ctx.cfg, &mctx, &dec);
