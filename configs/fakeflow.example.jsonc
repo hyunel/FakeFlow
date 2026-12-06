@@ -1,88 +1,98 @@
 {
-  "interfaces": ["pppoe-wan"],
-  "ipv4": true,
-  "ipv6": true,
-  "firewall": "auto",        // auto (nft -> iptables) | nft | iptables | none
-  "nfq_num": 512,
-  "fwmark": "0x8000",        // optional mask: "0x8000/0x8000"
-  "nf_ports": ["!22"],       // optional global port filter (e.g. skip SSH port 22 directly in kernel)
+  // Netfilter-native configuration (1:1 mapped to nftables / iptables pipeline)
+  "network": {
+    "mode": "router",               // router (FORWARD + OUTPUT, explicit WAN) | host (local OUTPUT/INPUT only)
+    "wan_interfaces": ["pppoe-wan"],
+    // "lan_macs": ["00:11:22:33:44:55"], // optional: only process traffic from specific LAN hosts (IPv4 + IPv6)
+    "ipv4": true,
+    "ipv6": true,
+    "firewall": "auto",             // auto (nft -> iptables) | nft | iptables | none
+    "nfq_num": 512,
+    "fwmark": "0x8000/0x8000",      // injected packets: raw OUTPUT notrack + queue bypass
+    "ctmark": "0x00800000"          // single conntrack mark bit (DONE)
+  },
+
   "ttl": 2,
   "repeat": 2,
   "inspect_packets": 6,
-  "log_level": "info",       // error | warn | info | debug
+  "log_level": "info",              // error | warn | info | debug
+
+  // Global kernel-level exclusions (never queued to userspace)
+  "exclude": {
+    "ports": [22, 53],
+    "macs": [],
+    "cidrs": []
+  },
 
   // Named decoys (single object or same-protocol array).
-  // Multi-entry arrays use deterministic per-endpoint sticky hashing so the same peer:port stays consistent.
+  // L4 transport is inferred from type (http/tls/ssh -> tcp, rtp/quic -> udp).
   "decoys": {
-    "tls_speedtest": { "type": "tls",  "sni": "*.speedtest.net" },
+    "tls_speedtest":  { "type": "tls",  "sni": "*.speedtest.net" },
     "tls_pool": [
-      { "type": "tls",  "sni": "*.speedtest.net" },
-      { "type": "tls",  "sni": "www.10010.com" },
-      { "type": "tls",  "sni": "www.baidu.com" }
+      { "type": "tls", "sni": "*.speedtest.net" },
+      { "type": "tls", "sni": "www.10010.com" },
+      { "type": "tls", "sni": "www.baidu.com" }
     ],
     "http_speedtest": { "type": "http", "host": "speedtest.net", "path": "/download?size=100000000", "user_agent": "Speedtest/1.0" },
     "ssh_banner":     { "type": "ssh",  "banner": "SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13" },
     "udp_rtp":        { "type": "rtp",  "payload_type": 96, "size": 172 },
-    "udp_quic":       { "type": "quic", "sni": "www.baidu.com", "size": 1200 }
+    "udp_quic":       { "type": "quic", "size": 1200 }
   },
 
-  // Ordered rules (first match injects decoy; unmatched flows are not injected).
-  // Host/port/MAC/domain filters all support !negation (e.g. "!.speedtest.net", "!22").
-  "rules": [
-    // Example: match a specific LAN host by L2 source MAC in FORWARD
-    // (covers outbound LAN payloads & inbound TCP handshake SYN-ACK across IPv4 & dynamic IPv6)
-    // {
-    //   "name": "nas_inbound_only",
-    //   "trigger": "handshake",
-    //   "match": { "direction": "inbound", "l4": "tcp", "mac": ["00:11:22:33:44:55"] },
-    //   "decoy": "tls_speedtest"
-    // },
-    {
-      "name": "port5201_tcp",
-      "trigger": "handshake",
-      "match": { "direction": "inbound", "l4": "tcp", "port": [5201] },
-      "decoy": "tls_speedtest"
-    },
-    {
-      "name": "port5201_udp",
-      "match": { "l4": "udp", "port": [5201], "proto": ["udp_raw", "bt_utp", "bt_dht", "wireguard", "sip", "quic", "dns"] },
-      "decoy": "udp_rtp"
-    },
-    {
-      "name": "severe_qos_http",
-      "trigger": "payload",
-      "match": {
-        "direction": "outbound",
-        "l4": "tcp",
-        "proto": ["http"],
-        "domain": ["!.speedtest.net", "!.speedtest.cn", "!.10010.com", "!.cloudflare.com", "!test.ustc.edu.cn", "!www.baidu.com"]
+  // Layered policies:
+  //   policies.early   -> L3/L4 handshake-stage rules (no proto/domain allowed)
+  //   policies.payload -> L7 payload-stage rules (evaluated strictly in order if early did not match)
+  "policies": {
+    "early": [
+      {
+        "name": "port5201_tcp",
+        "match": { "direction": "inbound", "l4": "tcp", "port": [5201] },
+        "decoy": "tls_speedtest"
+      }
+    ],
+
+    "payload": [
+      {
+        "name": "port5201_udp",
+        "match": {
+          "l4": "udp",
+          "port": [5201],
+          "proto": ["udp_raw", "bt_utp", "bt_dht", "wireguard", "sip", "quic"]
+        },
+        "decoy": "udp_rtp"
       },
-      "decoy": "http_speedtest"
-    },
-    {
-      "name": "severe_qos_tcp",
-      "trigger": "payload",
-      "match": { "direction": "outbound", "l4": "tcp", "proto": ["bt", "raw", "sip", "rtmp", "rtsp"] },
-      "decoy": "tls_pool"
-    },
-    {
-      "name": "severe_qos_tls_pcdn",
-      "trigger": "payload",
-      "match": {
-        "l4": "tcp",
-        "proto": ["tls"],
-        "domain": [".bilivideo.com", ".bilivideo.cn", ".douyinvod.com", ".douyincdn.com", ".pcs.baidu.com", "*pcdn*", "*mcdn*"]
+      {
+        "name": "severe_qos_http",
+        "match": {
+          "direction": "outbound",
+          "l4": "tcp",
+          "proto": ["http"],
+          "domain": ["!.speedtest.net", "!.speedtest.cn", "!.10010.com", "!.cloudflare.com", "!test.ustc.edu.cn", "!www.baidu.com"]
+        },
+        "decoy": "http_speedtest"
       },
-      "decoy": "tls_speedtest"
-    },
-    {
-      "name": "severe_qos_udp",
-      "match": {
-        "l4": "udp",
-        "proto": ["bt_utp", "bt_dht", "wireguard", "sip", "quic", "udp_raw", "dns"],
-        "domain": ["!*speedtest*", "!.10010.com", "!.baidu.com"]
+      {
+        "name": "severe_qos_tcp",
+        "match": { "direction": "outbound", "l4": "tcp", "proto": ["bt", "raw", "sip", "rtmp", "rtsp"] },
+        "decoy": "tls_pool"
       },
-      "decoy": "udp_rtp"
-    }
-  ]
+      {
+        "name": "severe_qos_tls_pcdn",
+        "match": {
+          "l4": "tcp",
+          "proto": ["tls"],
+          "domain": [".bilivideo.com", ".bilivideo.cn", ".douyinvod.com", ".douyincdn.com", ".pcs.baidu.com", "*pcdn*", "*mcdn*"]
+        },
+        "decoy": "tls_speedtest"
+      },
+      {
+        "name": "severe_qos_udp",
+        "match": {
+          "l4": "udp",
+          "proto": ["bt_utp", "bt_dht", "wireguard", "sip", "quic", "udp_raw"]
+        },
+        "decoy": "udp_rtp"
+      }
+    ]
+  }
 }

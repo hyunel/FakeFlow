@@ -1,5 +1,5 @@
 /*
- * rule.c - FakeFlow (merged & refactored from FakeHTTP & FakeSIP)
+ * rule.c - FakeFlow layered policy evaluator (early & payload stages)
  *
  * Original works Copyright (C) 2025  MikeWang000000
  *
@@ -30,9 +30,8 @@ static uint32_t sticky_hash(const ff_ip_t *ip, uint16_t port)
                                                : ip->u.v6.s6_addr;
     size_t n = (ip->family == AF_INET) ? sizeof(ip->u.v4) : sizeof(ip->u.v6);
     uint32_t h = 2166136261U;
-    size_t i;
 
-    for (i = 0; i < n; i++) {
+    for (size_t i = 0; i < n; i++) {
         h ^= p[i];
         h *= 16777619U;
     }
@@ -51,18 +50,10 @@ int ff_rule_pick_decoy(const ff_rule_t *rule, const ff_match_ctx_t *ctx)
     if (rule->decoy_cnt == 1 || !ctx) {
         return rule->decoy_indices[0];
     }
-    /* Sticky per-endpoint selection: same peer IP + service port always gets
-     * same decoy */
     const ff_ip_t *peer_ip = (ctx->direction == FF_DIR_INBOUND) ? &ctx->src_ip
                                                                 : &ctx->dst_ip;
     uint32_t h = sticky_hash(peer_ip, ctx->dst_port);
     return rule->decoy_indices[h % rule->decoy_cnt];
-}
-
-int ff_rule_needs_l7(const ff_rule_t *r)
-{
-    return (r->proto_mask != 0 && r->proto_mask != FF_PROTO_ANY) ||
-           r->domain_cnt > 0;
 }
 
 static int match_l3_l4(const ff_rule_t *r, const ff_match_ctx_t *ctx)
@@ -85,10 +76,6 @@ static int match_l3_l4(const ff_rule_t *r, const ff_match_ctx_t *ctx)
                                                  r->any_ips, r->any_ip_cnt)) {
         return 0;
     }
-    if (r->mac_cnt &&
-        !ff_net_mac_list_match(ctx->mac, ctx->has_mac, r->macs, r->mac_cnt)) {
-        return 0;
-    }
     if (r->src_port_cnt && !ff_net_port_list_match(ctx->src_port, r->src_ports,
                                                    r->src_port_cnt)) {
         return 0;
@@ -105,63 +92,50 @@ static int match_l3_l4(const ff_rule_t *r, const ff_match_ctx_t *ctx)
     return 1;
 }
 
-void ff_rule_eval(const ff_config_t *cfg, const ff_match_ctx_t *ctx,
-                  ff_eval_phase_t phase, ff_decision_t *out)
+void ff_rule_eval_early(const ff_config_t *cfg, const ff_match_ctx_t *ctx,
+                        ff_decision_t *out)
 {
-    size_t i;
-    int has_deferred = 0;
-    int deferred_decoy_idx = -1;
-    int deferred_conflict = 0;
-
     memset(out, 0, sizeof(*out));
     out->rule_idx = -1;
     out->decoy_idx = -1;
 
-    for (i = 0; i < cfg->rule_cnt; i++) {
-        const ff_rule_t *r = &cfg->rules[i];
+    for (size_t i = 0; i < cfg->early_rule_cnt; i++) {
+        const ff_rule_t *r = &cfg->early_rules[i];
         if (!match_l3_l4(r, ctx)) {
             continue;
         }
+        out->matched = 1;
+        out->rule_idx = (int) i;
+        out->decoy_idx = ff_rule_pick_decoy(r, ctx);
+        return;
+    }
+}
 
-        if (phase == FF_PHASE_HANDSHAKE) {
-            if (r->trigger == FF_TRIGGER_PAYLOAD ||
-                (r->trigger == FF_TRIGGER_AUTO && ff_rule_needs_l7(r))) {
-                int didx = ff_rule_pick_decoy(r, ctx);
-                if (!has_deferred) {
-                    deferred_decoy_idx = didx;
-                } else if (deferred_decoy_idx != didx) {
-                    deferred_conflict = 1;
-                }
-                has_deferred = 1;
+void ff_rule_eval_payload(const ff_config_t *cfg, const ff_match_ctx_t *ctx,
+                          ff_decision_t *out)
+{
+    memset(out, 0, sizeof(*out));
+    out->rule_idx = -1;
+    out->decoy_idx = -1;
+
+    for (size_t i = 0; i < cfg->payload_rule_cnt; i++) {
+        const ff_rule_t *r = &cfg->payload_rules[i];
+        if (!match_l3_l4(r, ctx)) {
+            continue;
+        }
+        if (r->proto_mask != 0 && r->proto_mask != FF_PROTO_ANY) {
+            if (!ctx->has_l7 || (ctx->l7.proto & r->proto_mask) == 0) {
                 continue;
-            }
-            if (r->trigger == FF_TRIGGER_AUTO) {
-                int didx = ff_rule_pick_decoy(r, ctx);
-                if (deferred_conflict ||
-                    (has_deferred && deferred_decoy_idx != didx)) {
-                    return;
-                }
-            }
-        } else {
-            if (r->trigger == FF_TRIGGER_HANDSHAKE) {
-                continue;
-            }
-            if (r->proto_mask != 0 && r->proto_mask != FF_PROTO_ANY) {
-                if (!ctx->has_l7 || (ctx->l7.proto & r->proto_mask) == 0) {
-                    continue;
-                }
-            }
-            if (r->domain_cnt > 0) {
-                if (!ctx->has_l7 ||
-                    !ff_net_domain_list_match(
-                        ctx->l7.domain,
-                        (const char(*)[FF_HOST_MAX]) r->domains,
-                        r->domain_cnt)) {
-                    continue;
-                }
             }
         }
-
+        if (r->domain_cnt > 0) {
+            if (!ctx->has_l7 ||
+                !ff_net_domain_list_match(
+                    ctx->l7.domain, (const char(*)[FF_HOST_MAX]) r->domains,
+                    r->domain_cnt)) {
+                continue;
+            }
+        }
         out->matched = 1;
         out->rule_idx = (int) i;
         out->decoy_idx = ff_rule_pick_decoy(r, ctx);

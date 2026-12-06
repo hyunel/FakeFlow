@@ -1,5 +1,12 @@
 /*
- * nfqueue.c - FakeFlow (merged & refactored from FakeHTTP & FakeSIP)
+ * nfqueue.c - FakeFlow libmnl-based NFQUEUE + conntrack integration
+ *
+ * Uses libmnl + libnetfilter_queue (nfq_nlmsg_*) directly with:
+ *   - NFQA_CFG_F_FAIL_OPEN | NFQA_CFG_F_CONNTRACK | NFQA_CFG_F_GSO
+ *   - NETLINK_NO_ENOBUFS
+ *   - Direct parsing of NFQA_CT (CTA_MARK, CTA_TUPLE_ORIG, CTA_TUPLE_REPLY)
+ *     and NFQA_CT_INFO (IP_CT_IS_REPLY)
+ *   - Direct kernel ct->mark update via NFQA_CT (CTA_MARK + CTA_MARK_MASK)
  *
  * Original works Copyright (C) 2025  MikeWang000000
  *
@@ -22,289 +29,317 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <libmnl/libmnl.h>
 #include <libnetfilter_queue/libnetfilter_queue.h>
-#include <linux/if_packet.h>
 #include <linux/netfilter.h>
+#include <linux/netfilter/nf_conntrack_common.h>
+#include <linux/netfilter/nfnetlink_conntrack.h>
 #include <linux/netfilter/nfnetlink_queue.h>
-#include <net/if.h>
+#include <linux/netlink.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 
 #include "common.h"
-#include "firewall.h"
 #include "logging.h"
-#include "netutil.h"
-#include "packet.h"
 #include "rawsend.h"
 #include "sysutil.h"
 
-#ifndef NF_INET_PRE_ROUTING
-#define NF_INET_PRE_ROUTING  0
-#define NF_INET_LOCAL_IN     1
-#define NF_INET_FORWARD      2
-#define NF_INET_LOCAL_OUT    3
-#define NF_INET_POST_ROUTING 4
+#ifndef NETLINK_NO_ENOBUFS
+#define NETLINK_NO_ENOBUFS 5
 #endif
 
-#define NFQ_COPY_LEN 2048
-#define NFQ_RECV_BUF 8192
+#define NFQ_COPY_LEN 8192
+#define NFQ_RECV_BUF 65536
 
-static int g_nfq_fd = -1;
-static struct nfq_handle *g_nfq_h = NULL;
-static struct nfq_q_handle *g_nfq_qh = NULL;
+static struct mnl_socket *g_nl = NULL;
+static uint32_t g_portid = 0;
+
+/* ---------------- NFQA_CT Nested Attribute Parsers ---------------- */
+
+static int parse_tuple_ip_cb(const struct nlattr *attr, void *data)
+{
+    ff_ct_tuple_t *t = (ff_ct_tuple_t *) data;
+    uint16_t type = mnl_attr_get_type(attr);
+    uint16_t len = mnl_attr_get_payload_len(attr);
+
+    if (type == CTA_IP_V4_SRC && len == 4) {
+        t->src_ip.family = AF_INET;
+        memcpy(&t->src_ip.u.v4, mnl_attr_get_payload(attr), 4);
+    } else if (type == CTA_IP_V4_DST && len == 4) {
+        t->dst_ip.family = AF_INET;
+        memcpy(&t->dst_ip.u.v4, mnl_attr_get_payload(attr), 4);
+    } else if (type == CTA_IP_V6_SRC && len == 16) {
+        t->src_ip.family = AF_INET6;
+        memcpy(&t->src_ip.u.v6, mnl_attr_get_payload(attr), 16);
+    } else if (type == CTA_IP_V6_DST && len == 16) {
+        t->dst_ip.family = AF_INET6;
+        memcpy(&t->dst_ip.u.v6, mnl_attr_get_payload(attr), 16);
+    }
+    return MNL_CB_OK;
+}
+
+static int parse_tuple_proto_cb(const struct nlattr *attr, void *data)
+{
+    ff_ct_tuple_t *t = (ff_ct_tuple_t *) data;
+    uint16_t type = mnl_attr_get_type(attr);
+
+    if (type == CTA_PROTO_SRC_PORT && mnl_attr_get_payload_len(attr) == 2) {
+        t->sport = ntohs(mnl_attr_get_u16(attr));
+    } else if (type == CTA_PROTO_DST_PORT &&
+               mnl_attr_get_payload_len(attr) == 2) {
+        t->dport = ntohs(mnl_attr_get_u16(attr));
+    }
+    return MNL_CB_OK;
+}
+
+static int parse_tuple_cb(const struct nlattr *attr, void *data)
+{
+    ff_ct_tuple_t *t = (ff_ct_tuple_t *) data;
+    uint16_t type = mnl_attr_get_type(attr);
+
+    if (type == CTA_TUPLE_IP) {
+        mnl_attr_parse_nested(attr, parse_tuple_ip_cb, t);
+    } else if (type == CTA_TUPLE_PROTO) {
+        mnl_attr_parse_nested(attr, parse_tuple_proto_cb, t);
+    }
+    return MNL_CB_OK;
+}
+
+static int parse_ct_cb(const struct nlattr *attr, void *data)
+{
+    ff_nfq_pkt_t *p = (ff_nfq_pkt_t *) data;
+    uint16_t type = mnl_attr_get_type(attr);
+
+    if (type == CTA_TUPLE_ORIG) {
+        mnl_attr_parse_nested(attr, parse_tuple_cb, &p->ct_orig);
+        if (p->ct_orig.src_ip.family != 0 && p->ct_orig.dst_ip.family != 0) {
+            p->ct_orig.valid = 1;
+        }
+    } else if (type == CTA_TUPLE_REPLY) {
+        mnl_attr_parse_nested(attr, parse_tuple_cb, &p->ct_reply);
+        if (p->ct_reply.src_ip.family != 0 && p->ct_reply.dst_ip.family != 0) {
+            p->ct_reply.valid = 1;
+        }
+    }
+    return MNL_CB_OK;
+}
+
+/* ---------------- Verdict Sending ---------------- */
+
+static int send_verdict(uint32_t pkt_id, uint32_t verdict, int set_ct_done,
+                        const uint8_t *mod_pkt, size_t mod_len)
+{
+    char buf[NFQ_COPY_LEN + 512];
+    struct nlmsghdr *nlh = nfq_nlmsg_put(buf, NFQNL_MSG_VERDICT,
+                                         g_ctx.cfg.nfq_num);
+
+    nfq_nlmsg_verdict_put(nlh, (int) pkt_id, (int) verdict);
+    if (set_ct_done) {
+        struct nlattr *nest = mnl_attr_nest_start(nlh, NFQA_CT);
+        mnl_attr_put_u32(nlh, CTA_MARK, htonl(g_ctx.cfg.ctmark_done));
+        mnl_attr_put_u32(nlh, CTA_MARK_MASK, htonl(g_ctx.cfg.ctmark_done));
+        mnl_attr_nest_end(nlh, nest);
+    }
+    if (mod_pkt && mod_len > 0 && mod_len < NFQ_COPY_LEN) {
+        nfq_nlmsg_verdict_put_pkt(nlh, mod_pkt, (uint32_t) mod_len);
+    }
+    return mnl_socket_sendto(g_nl, nlh, nlh->nlmsg_len) < 0 ? -1 : 0;
+}
 
 typedef struct {
-    struct nfq_q_handle *qh;
     uint32_t pkt_id;
     int done;
-    int ret;
-} nfq_accept_ctx_t;
+} accept_ctx_t;
 
-static void nfq_accept_now(void *arg)
+static void accept_now_cb(void *arg, int set_ct_done)
 {
-    nfq_accept_ctx_t *a = (nfq_accept_ctx_t *) arg;
+    accept_ctx_t *a = (accept_ctx_t *) arg;
     if (!a->done) {
-        a->ret = nfq_set_verdict(a->qh, a->pkt_id, NF_ACCEPT, 0, NULL);
+        (void) send_verdict(a->pkt_id, NF_ACCEPT, set_ct_done, NULL, 0);
         a->done = 1;
     }
 }
 
-static int iface_pattern_match(const char *ifname, const char *pat)
+static int queue_cb(const struct nlmsghdr *nlh, void *data)
 {
-    size_t plen = strlen(pat);
-    if (plen > 0 && (pat[plen - 1] == '+' || pat[plen - 1] == '*')) {
-        return strncmp(ifname, pat, plen - 1) == 0;
-    }
-    return strcmp(ifname, pat) == 0;
-}
+    struct nlattr *attr[NFQA_MAX + 1];
+    ff_nfq_pkt_t pkt;
+    ff_verdict_t v;
 
-static int is_configured_wan(uint32_t ifidx)
-{
-    /* Kernel ifindex increases monotonically (redial allocates a new index),
-     * so memoizing last WAN/LAN index avoids per-packet if_indextoname(). */
-    static uint32_t last_wan = 0, last_lan = 0;
-    char ifname[IF_NAMESIZE];
-    size_t i;
-
-    if (!ifidx || ifidx == last_lan) {
-        return 0;
-    }
-    if (ifidx == last_wan) {
-        return 1;
-    }
-    if (if_indextoname(ifidx, ifname)) {
-        for (i = 0; i < g_ctx.cfg.iface_cnt; i++) {
-            if (iface_pattern_match(ifname, g_ctx.cfg.ifaces[i])) {
-                last_wan = ifidx;
-                return 1;
-            }
-        }
-    }
-    last_lan = ifidx;
-    return 0;
-}
-
-static int resolve_direction_and_iface(uint8_t hook, uint32_t iif,
-                                       uint32_t oif, uint8_t *pkt_data,
-                                       size_t pkt_len, struct sockaddr_ll *sll)
-{
-    if (hook == NF_INET_PRE_ROUTING || hook == NF_INET_LOCAL_IN) {
-        if (!iif) {
-            return -1;
-        }
-        sll->sll_pkttype = PACKET_HOST;
-        sll->sll_ifindex = (int) iif;
-        return 0;
-    }
-    if (hook == NF_INET_LOCAL_OUT || hook == NF_INET_POST_ROUTING ||
-        (!ff_fw_is_iptables() && g_ctx.cfg.fw_mode != FF_FW_NONE)) {
-        if (!oif) {
-            return -1;
-        }
-        sll->sll_pkttype = PACKET_OUTGOING;
-        sll->sll_ifindex = (int) oif;
-        return 0;
-    }
-
-    /* iptables FORWARD sees both WAN->LAN and LAN->WAN post-DNAT */
-    if (!g_ctx.cfg.all_ifaces) {
-        if (oif && is_configured_wan(oif)) {
-            sll->sll_pkttype = PACKET_OUTGOING;
-            sll->sll_ifindex = (int) oif;
-            return 0;
-        }
-        if (iif && is_configured_wan(iif)) {
-            sll->sll_pkttype = PACKET_HOST;
-            sll->sll_ifindex = (int) iif;
-            return 0;
-        }
-    } else {
-        ff_pkt_meta_t meta;
-        if (ff_pkt_parse(pkt_data, pkt_len, &meta) == 0 &&
-            ff_net_ip_is_private(&meta.dst_ip) &&
-            !ff_net_ip_is_private(&meta.src_ip) && iif) {
-            sll->sll_pkttype = PACKET_HOST;
-            sll->sll_ifindex = (int) iif;
-            return 0;
-        }
-    }
-    if (oif) {
-        sll->sll_pkttype = PACKET_OUTGOING;
-        sll->sll_ifindex = (int) oif;
-        return 0;
-    }
-    if (iif) {
-        sll->sll_pkttype = PACKET_HOST;
-        sll->sll_ifindex = (int) iif;
-        return 0;
-    }
-    return -1;
-}
-
-static int nfq_cb(struct nfq_q_handle *qh, struct nfgenmsg *nfmsg,
-                  struct nfq_data *nfa, void *data)
-{
-    struct nfqnl_msg_packet_hdr *ph;
-    struct nfqnl_msg_packet_hw *hwph;
-    unsigned char *pkt_data = NULL;
-    struct sockaddr_ll sll;
-    uint32_t pkt_id, iif, oif;
-    int pkt_len, verdict, modified = 0;
-
-    (void) nfmsg;
     (void) data;
+    memset(attr, 0, sizeof(attr));
+    if (nfq_nlmsg_parse(nlh, attr) < 0) {
+        return MNL_CB_OK;
+    }
+    if (!attr[NFQA_PACKET_HDR]) {
+        return MNL_CB_OK;
+    }
 
-    ph = nfq_get_msg_packet_hdr(nfa);
-    if (!ph) {
+    struct nfqnl_msg_packet_hdr *ph = (struct nfqnl_msg_packet_hdr *)
+        mnl_attr_get_payload(attr[NFQA_PACKET_HDR]);
+
+    memset(&pkt, 0, sizeof(pkt));
+    pkt.pkt_id = ntohl(ph->packet_id);
+    pkt.hook = ph->hook;
+    if (attr[NFQA_IFINDEX_INDEV]) {
+        pkt.iif = ntohl(mnl_attr_get_u32(attr[NFQA_IFINDEX_INDEV]));
+    }
+    if (attr[NFQA_IFINDEX_OUTDEV]) {
+        pkt.oif = ntohl(mnl_attr_get_u32(attr[NFQA_IFINDEX_OUTDEV]));
+    }
+    if (attr[NFQA_CT_INFO]) {
+        pkt.ctinfo = ntohl(mnl_attr_get_u32(attr[NFQA_CT_INFO]));
+        pkt.is_reply = (pkt.ctinfo >= IP_CT_IS_REPLY) ? 1 : 0;
+    }
+    if (attr[NFQA_CT]) {
+        pkt.has_ct = 1;
+        mnl_attr_parse_nested(attr[NFQA_CT], parse_ct_cb, &pkt);
+    }
+    if (attr[NFQA_PAYLOAD]) {
+        pkt.pkt_data = (uint8_t *) mnl_attr_get_payload(attr[NFQA_PAYLOAD]);
+        pkt.pkt_len = mnl_attr_get_payload_len(attr[NFQA_PAYLOAD]);
+    }
+
+    if (!pkt.pkt_data || pkt.pkt_len == 0) {
+        (void) send_verdict(pkt.pkt_id, NF_ACCEPT, 0, NULL, 0);
+        return MNL_CB_OK;
+    }
+
+    accept_ctx_t actx = {pkt.pkt_id, 0};
+    memset(&v, 0, sizeof(v));
+    v.verdict = NF_ACCEPT;
+
+    ff_rawsend_handle(&pkt, &v, accept_now_cb, &actx);
+    if (!actx.done) {
+        (void) send_verdict(pkt.pkt_id, (uint32_t) v.verdict, v.set_ct_done,
+                            v.modified ? pkt.pkt_data : NULL,
+                            v.modified ? pkt.pkt_len : 0);
+    }
+    return MNL_CB_OK;
+}
+
+/* ---------------- Setup & Main Loop ---------------- */
+
+static int send_cfg_ack(struct nlmsghdr *nlh)
+{
+    char rbuf[4096];
+    nlh->nlmsg_flags |= NLM_F_ACK;
+    if (mnl_socket_sendto(g_nl, nlh, nlh->nlmsg_len) < 0) {
         return -1;
     }
-    pkt_id = ntohl(ph->packet_id);
-
-    pkt_len = nfq_get_payload(nfa, &pkt_data);
-    if (pkt_len <= 0 || !pkt_data) {
-        return nfq_set_verdict(qh, pkt_id, NF_ACCEPT, 0, NULL);
+    ssize_t r = mnl_socket_recvfrom(g_nl, rbuf, sizeof(rbuf));
+    if (r < 0) {
+        return -1;
     }
-
-    iif = nfq_get_indev(nfa);
-    oif = nfq_get_outdev(nfa);
-
-    memset(&sll, 0, sizeof(sll));
-    sll.sll_family = AF_PACKET;
-    sll.sll_protocol = ph->hw_protocol;
-    if (resolve_direction_and_iface(ph->hook, iif, oif, pkt_data,
-                                    (size_t) pkt_len, &sll) < 0) {
-        return nfq_set_verdict(qh, pkt_id, NF_ACCEPT, 0, NULL);
-    }
-
-    hwph = nfq_get_packet_hw(nfa);
-    if (hwph) {
-        uint16_t alen = ntohs(hwph->hw_addrlen);
-        if (alen > 0 && alen <= sizeof(hwph->hw_addr)) {
-            sll.sll_halen = (unsigned char) alen;
-            memcpy(sll.sll_addr, hwph->hw_addr, alen);
-        }
-    }
-
-    nfq_accept_ctx_t actx = {qh, pkt_id, 0, 0};
-    verdict = ff_rawsend_handle(&sll, pkt_data, (size_t) pkt_len, &modified,
-                                nfq_accept_now, &actx);
-    if (actx.done) {
-        return actx.ret;
-    }
-    if (verdict < 0) {
-        return nfq_set_verdict(qh, pkt_id, NF_ACCEPT, 0, NULL);
-    }
-
-    /* Only write back modified packets when not truncated (e.g. SYN TFO strip)
-     */
-    if (modified && verdict != NF_DROP && pkt_len < NFQ_COPY_LEN) {
-        return nfq_set_verdict(qh, pkt_id, (uint32_t) verdict,
-                               (uint32_t) pkt_len, pkt_data);
-    }
-    return nfq_set_verdict(qh, pkt_id, (uint32_t) verdict, 0, NULL);
+    return mnl_cb_run(rbuf, (size_t) r, 0, g_portid, NULL, NULL) < 0 ? -1 : 0;
 }
 
 int ff_nfq_setup(void)
 {
-    int opt = 0;
-    socklen_t opt_len = sizeof(opt);
+    char buf[512];
+    struct nlmsghdr *nlh;
+    int fd, opt;
 
-    g_nfq_h = nfq_open();
-    if (!g_nfq_h) {
-        FF_ERR("nfq_open() failed: %s", strerror(errno));
+    ff_nfq_cleanup();
+    g_nl = mnl_socket_open(NETLINK_NETFILTER);
+    if (!g_nl) {
+        FF_ERR("mnl_socket_open(NETLINK_NETFILTER) failed: %s",
+               strerror(errno));
         return -1;
     }
+    if (mnl_socket_bind(g_nl, 0, MNL_SOCKET_AUTOPID) < 0) {
+        FF_ERR("mnl_socket_bind() failed: %s", strerror(errno));
+        goto fail;
+    }
+    g_portid = mnl_socket_get_portid(g_nl);
 
-    g_nfq_qh = nfq_create_queue(g_nfq_h, (uint16_t) g_ctx.cfg.nfq_num, &nfq_cb,
-                                NULL);
-    if (!g_nfq_qh) {
+    nlh = nfq_nlmsg_put(buf, NFQNL_MSG_CONFIG, g_ctx.cfg.nfq_num);
+    nfq_nlmsg_cfg_put_cmd(nlh, AF_UNSPEC, NFQNL_CFG_CMD_BIND);
+    if (send_cfg_ack(nlh) < 0) {
         int saved = errno;
-        if (saved == EPERM && ff_sys_kill_running(0) == 0) {
-            FF_ERR("nfq_create_queue() failed: another instance is running");
+        if ((saved == EPERM || saved == EBUSY) &&
+            ff_sys_kill_running(0) == 0) {
+            FF_ERR("NFQUEUE %u bind failed: another instance is running",
+                   (unsigned) g_ctx.cfg.nfq_num);
         } else {
-            FF_ERR("nfq_create_queue(%u) failed: %s",
-                   (unsigned) g_ctx.cfg.nfq_num, strerror(saved));
+            FF_ERR("NFQUEUE %u bind failed: %s", (unsigned) g_ctx.cfg.nfq_num,
+                   strerror(saved));
         }
-        goto fail_close;
+        goto fail;
     }
 
-    if (nfq_set_mode(g_nfq_qh, NFQNL_COPY_PACKET, NFQ_COPY_LEN) < 0) {
-        FF_ERR("nfq_set_mode() failed: %s", strerror(errno));
-        goto fail_destroy;
+    /* Try FAIL_OPEN | CONNTRACK | GSO first; fall back without GSO on old
+     * kernels */
+    uint32_t flags = NFQA_CFG_F_FAIL_OPEN | NFQA_CFG_F_CONNTRACK |
+                     NFQA_CFG_F_GSO;
+    nlh = nfq_nlmsg_put(buf, NFQNL_MSG_CONFIG, g_ctx.cfg.nfq_num);
+    nfq_nlmsg_cfg_put_params(nlh, NFQNL_COPY_PACKET, NFQ_COPY_LEN);
+    mnl_attr_put_u32(nlh, NFQA_CFG_FLAGS, htonl(flags));
+    mnl_attr_put_u32(nlh, NFQA_CFG_MASK, htonl(flags));
+    if (send_cfg_ack(nlh) < 0) {
+        flags = NFQA_CFG_F_FAIL_OPEN | NFQA_CFG_F_CONNTRACK;
+        nlh = nfq_nlmsg_put(buf, NFQNL_MSG_CONFIG, g_ctx.cfg.nfq_num);
+        nfq_nlmsg_cfg_put_params(nlh, NFQNL_COPY_PACKET, NFQ_COPY_LEN);
+        mnl_attr_put_u32(nlh, NFQA_CFG_FLAGS, htonl(flags));
+        mnl_attr_put_u32(nlh, NFQA_CFG_MASK, htonl(flags));
+        if (send_cfg_ack(nlh) < 0) {
+            FF_ERR("NFQUEUE config(CONNTRACK|FAIL_OPEN) failed: %s "
+                   "(missing nf_conntrack_netlink kernel module?)",
+                   strerror(errno));
+            goto fail;
+        }
+        FF_WARN(
+            "NFQA_CFG_F_GSO unsupported by kernel; continuing without GSO");
     }
 
-    if (nfq_set_queue_flags(g_nfq_qh, NFQA_CFG_F_FAIL_OPEN,
-                            NFQA_CFG_F_FAIL_OPEN) < 0) {
-        FF_ERR("nfq_set_queue_flags(FAIL_OPEN) failed: %s", strerror(errno));
-        goto fail_destroy;
-    }
-
-    g_nfq_fd = nfq_fd(g_nfq_h);
-    if (getsockopt(g_nfq_fd, SOL_SOCKET, SO_RCVBUF, &opt, &opt_len) == 0 &&
-        opt < 1048576) {
-        opt = 1048576;
-        (void) setsockopt(g_nfq_fd, SOL_SOCKET, SO_RCVBUFFORCE, &opt,
-                          sizeof(opt));
+    fd = mnl_socket_get_fd(g_nl);
+    opt = 1;
+    (void) setsockopt(fd, SOL_NETLINK, NETLINK_NO_ENOBUFS, &opt, sizeof(opt));
+    opt = 2 * 1024 * 1024;
+    if (setsockopt(fd, SOL_SOCKET, SO_RCVBUFFORCE, &opt, sizeof(opt)) < 0) {
+        (void) setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &opt, sizeof(opt));
     }
 
     return 0;
 
-fail_destroy:
-    nfq_destroy_queue(g_nfq_qh);
-    g_nfq_qh = NULL;
-fail_close:
-    nfq_close(g_nfq_h);
-    g_nfq_h = NULL;
-    g_nfq_fd = -1;
+fail:
+    ff_nfq_cleanup();
     return -1;
 }
 
 void ff_nfq_cleanup(void)
 {
-    if (g_nfq_qh) {
-        nfq_destroy_queue(g_nfq_qh);
-        g_nfq_qh = NULL;
-    }
-    if (g_nfq_h) {
-        nfq_close(g_nfq_h);
-        g_nfq_h = NULL;
-        g_nfq_fd = -1;
+    if (g_nl) {
+        char buf[256];
+        struct nlmsghdr *nlh = nfq_nlmsg_put(buf, NFQNL_MSG_CONFIG,
+                                             g_ctx.cfg.nfq_num);
+        nfq_nlmsg_cfg_put_cmd(nlh, AF_UNSPEC, NFQNL_CFG_CMD_UNBIND);
+        (void) mnl_socket_sendto(g_nl, nlh, nlh->nlmsg_len);
+        mnl_socket_close(g_nl);
+        g_nl = NULL;
+        g_portid = 0;
     }
 }
 
 int ff_nfq_loop(void)
 {
-    uint8_t buff[NFQ_RECV_BUF] __attribute__((aligned(8)));
+    uint8_t *buff = malloc(NFQ_RECV_BUF);
     int err_cnt = 0;
+
+    if (!buff) {
+        FF_ERR("malloc(NFQ_RECV_BUF) failed");
+        return -1;
+    }
 
     while (!g_ctx.exit_flag) {
         if (err_cnt >= 20) {
             FF_ERR("Too many consecutive NFQUEUE errors, exiting");
+            free(buff);
             return -1;
         }
-        ssize_t n = recv(g_nfq_fd, buff, sizeof(buff), 0);
+        ssize_t n = mnl_socket_recvfrom(g_nl, buff, NFQ_RECV_BUF);
         if (n < 0) {
             if (errno == EINTR) {
                 continue;
@@ -315,13 +350,16 @@ int ff_nfq_loop(void)
                 continue;
             }
             FF_ERR("NFQUEUE recv() fatal: %s", strerror(errno));
+            free(buff);
             return -1;
         }
-        if (nfq_handle_packet(g_nfq_h, (char *) buff, (int) n) < 0) {
+        if (mnl_cb_run(buff, (size_t) n, 0, g_portid, queue_cb, NULL) < 0) {
             err_cnt++;
             continue;
         }
         err_cnt = 0;
     }
+
+    free(buff);
     return 0;
 }

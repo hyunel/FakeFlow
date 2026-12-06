@@ -1,5 +1,5 @@
 /*
- * rawsend.h - FakeFlow (merged & refactored from FakeHTTP & FakeSIP)
+ * rawsend.h - FakeFlow stateless packet handler & notrack raw injector
  *
  * Original works Copyright (C) 2025  MikeWang000000
  *
@@ -20,16 +20,11 @@
 #ifndef FF_RAWSEND_H
 #define FF_RAWSEND_H
 
-#include <linux/if_packet.h>
-#include <stddef.h>
-#include <stdint.h>
-
-typedef void (*ff_rawsend_accept_fn)(void *arg);
+#include "nfqueue.h"
 
 int ff_rawsend_setup(void);
 void ff_rawsend_cleanup(void);
-int ff_rawsend_handle(struct sockaddr_ll *sll, uint8_t *pkt_data,
-                      size_t pkt_len, int *modified,
-                      ff_rawsend_accept_fn accept_now, void *accept_arg);
+void ff_rawsend_handle(ff_nfq_pkt_t *pkt, ff_verdict_t *out,
+                       ff_accept_now_fn accept_now, void *accept_arg);
 
 #endif /* FF_RAWSEND_H */

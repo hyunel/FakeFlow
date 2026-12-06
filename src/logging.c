@@ -1,5 +1,5 @@
 /*
- * logging.c - FakeFlow (merged & refactored from FakeHTTP & FakeSIP)
+ * logging.c - FakeFlow rate-limited logger
  *
  * Original works Copyright (C) 2025  MikeWang000000
  *
@@ -72,6 +72,7 @@ int ff_log_setup(void)
 void ff_log_cleanup(void)
 {
     if (g_ctx.log_fp && g_ctx.log_fp != stderr && g_ctx.log_fp != stdout) {
+        fflush(g_ctx.log_fp);
         fclose(g_ctx.log_fp);
     }
     g_ctx.log_fp = stderr;
@@ -104,7 +105,9 @@ void ff_log_msg(ff_log_level_t level, const char *file, unsigned long line,
     vfprintf(fp, fmt, args);
     va_end(args);
     fputc('\n', fp);
-    fflush(fp);
+    if (level <= FF_LOG_WARN) {
+        fflush(fp);
+    }
 }
 
 void ff_log_raw(const char *fmt, ...)

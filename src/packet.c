@@ -121,10 +121,10 @@ int ff_pkt_parse(uint8_t *pkt_data, size_t pkt_len, ff_pkt_meta_t *meta)
         l3_len = (size_t) iph->ihl * 4;
         uint16_t tot_len = ntohs(iph->tot_len);
         if (l3_len < sizeof(struct iphdr) || pkt_len < l3_len ||
-            tot_len < l3_len) {
+            (tot_len != 0 && tot_len < l3_len)) {
             return -1;
         }
-        if (tot_len < pkt_len) {
+        if (tot_len != 0 && tot_len < pkt_len) {
             pkt_len = tot_len; /* Strip trailing L2 padding */
         }
         meta->family = AF_INET;
@@ -140,9 +140,12 @@ int ff_pkt_parse(uint8_t *pkt_data, size_t pkt_len, ff_pkt_meta_t *meta)
         }
         struct ip6_hdr *ip6 = (struct ip6_hdr *) pkt_data;
         l3_len = sizeof(struct ip6_hdr);
-        size_t tot_len = l3_len + ntohs(ip6->ip6_plen);
-        if (tot_len < pkt_len) {
-            pkt_len = tot_len;
+        uint16_t plen6 = ntohs(ip6->ip6_plen);
+        if (plen6 != 0) {
+            size_t tot_len = l3_len + plen6;
+            if (tot_len < pkt_len) {
+                pkt_len = tot_len;
+            }
         }
         uint8_t nxt = ip6->ip6_nxt;
         int ext_hops = 0;

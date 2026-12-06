@@ -347,7 +347,7 @@ static ff_jval_t *jparse_val(jparse_t *jp, int depth)
     if (*jp->p == '-' || isdigit((unsigned char) *jp->p)) {
         char *endp = NULL;
         errno = 0;
-        long long n = strtoll(jp->p, &endp, 0);
+        long long n = strtoll(jp->p, &endp, 10);
         if (errno != 0 || endp == jp->p) {
             set_err(jp, ln, "invalid number");
             return NULL;

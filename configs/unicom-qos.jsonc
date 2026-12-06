@@ -1,54 +1,65 @@
 {
   // Tuned for China Unicom upload QoS (DPI at ttl=2); see docs/unicom-qos-analysis.md
-  "interfaces": ["pppoe-wan"],
-  "ipv4": true,
-  "ipv6": true,
-  "firewall": "auto",        // auto (nft -> iptables) | nft | iptables | none
-  "nfq_num": 512,
-  "fwmark": "0x8000",
+  "network": {
+    "mode": "router",
+    "wan_interfaces": ["pppoe-wan"],
+    "ipv4": true,
+    "ipv6": true,
+    "firewall": "auto",             // auto (nft -> iptables) | nft | iptables | none
+    "nfq_num": 512,
+    "fwmark": "0x8000/0x8000",      // raw OUTPUT notrack + bypass queue
+    "ctmark": "0x00800000"          // single conntrack mark bit for completed flows
+  },
+
   "ttl": 2,
   "repeat": 2,
+  "inspect_packets": 6,
   "log_level": "info",
 
+  "exclude": {
+    "ports": [22, 53]
+  },
+
   // Keep decoys single-protocol per rule to avoid protocol-flapping anomalies.
-  // TLS "*.speedtest.net" generates fresh random subdomains + ClientHello fields per flow.
   "decoys": {
     "tls_speedtest":  { "type": "tls",  "sni": "*.speedtest.net" },
     "http_speedtest": { "type": "http", "host": "speedtest.net", "path": "/download?size=100000000", "user_agent": "Speedtest/1.0" },
     "udp_rtp":        { "type": "rtp",  "payload_type": 96, "size": 172 }
   },
 
-  "rules": [
-    {
-      "name": "severe_http",
-      "trigger": "payload",
-      "match": {
-        "l4": "tcp",
-        "proto": ["http"],
-        "domain": ["!.speedtest.net", "!.speedtest.cn", "!.10010.com", "!.cloudflare.com", "!test.ustc.edu.cn", "!www.baidu.com"]
+  "policies": {
+    "payload": [
+      {
+        "name": "severe_http",
+        "match": {
+          "l4": "tcp",
+          "proto": ["http"],
+          "domain": ["!.speedtest.net", "!.speedtest.cn", "!.10010.com", "!.cloudflare.com", "!test.ustc.edu.cn", "!www.baidu.com"]
+        },
+        "decoy": "http_speedtest"
       },
-      "decoy": "http_speedtest"
-    },
-    {
-      "name": "severe_tcp",
-      "trigger": "payload",
-      "match": { "l4": "tcp", "proto": ["bt", "raw", "sip", "rtmp", "rtsp"] },
-      "decoy": "tls_speedtest"
-    },
-    {
-      "name": "severe_tls_pcdn",
-      "trigger": "payload",
-      "match": { "l4": "tcp", "proto": ["tls"], "domain": [".bilivideo.com", ".douyinvod.com", ".pcs.baidu.com", "*pcdn*"] },
-      "decoy": "tls_speedtest"
-    },
-    {
-      "name": "severe_udp",
-      "match": {
-        "l4": "udp",
-        "proto": ["bt_utp", "bt_dht", "wireguard", "sip", "quic", "udp_raw"],
-        "domain": ["!*speedtest*", "!.10010.com", "!.baidu.com"]
+      {
+        "name": "severe_tcp",
+        "match": { "l4": "tcp", "proto": ["bt", "raw", "sip", "rtmp", "rtsp"] },
+        "decoy": "tls_speedtest"
       },
-      "decoy": "udp_rtp"
-    }
-  ]
+      {
+        "name": "severe_tls_pcdn",
+        "match": {
+          "l4": "tcp",
+          "proto": ["tls"],
+          "domain": [".bilivideo.com", ".douyinvod.com", ".pcs.baidu.com", "*pcdn*"]
+        },
+        "decoy": "tls_speedtest"
+      },
+      {
+        "name": "severe_udp",
+        "match": {
+          "l4": "udp",
+          "proto": ["bt_utp", "bt_dht", "wireguard", "sip", "quic", "udp_raw"]
+        },
+        "decoy": "udp_rtp"
+      }
+    ]
+  }
 }

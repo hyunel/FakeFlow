@@ -1,5 +1,5 @@
 /*
- * firewall.h - FakeFlow (merged & refactored from FakeHTTP & FakeSIP)
+ * firewall.h - FakeFlow Netfilter (nftables / iptables) pipeline setup
  *
  * Original works Copyright (C) 2025  MikeWang000000
  *
@@ -22,7 +22,7 @@
 
 #include "common.h"
 
-int ff_fw_setup(ff_config_t *cfg);
+int ff_fw_setup(const ff_config_t *cfg);
 void ff_fw_cleanup(const ff_config_t *cfg);
 int ff_fw_is_iptables(void);
 

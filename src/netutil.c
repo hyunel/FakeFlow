@@ -259,23 +259,6 @@ int ff_net_parse_mac(const char *str, ff_mac_t *out)
     return *p == '\0' ? 0 : -1;
 }
 
-int ff_net_ip_is_private(const ff_ip_t *ip)
-{
-    if (ip->family == AF_INET) {
-        uint32_t a = ntohl(ip->u.v4.s_addr);
-        return (a >> 24) == 10 || (a >> 24) == 127 ||
-               (a >> 20) == (172U << 4 | 1U) ||
-               (a >> 16) == ((192U << 8) | 168U) ||
-               (a >> 22) == ((100U << 2) | 1U);
-    }
-    if (ip->family == AF_INET6) {
-        uint8_t b0 = ip->u.v6.s6_addr[0];
-        return (b0 & 0xFEU) == 0xFCU ||
-               (b0 == 0xFEU && (ip->u.v6.s6_addr[1] & 0xC0U) == 0x80U);
-    }
-    return 0;
-}
-
 int ff_net_parse_port_range(const char *str, ff_port_range_t *out)
 {
     const char *p = str;
@@ -441,35 +424,6 @@ int ff_net_cidr_pair_match(const ff_ip_t *ip1, const ff_ip_t *ip2,
     return has_positive ? matched_positive : 1;
 }
 
-int ff_net_mac_list_match(const uint8_t mac[6], int has_mac,
-                          const ff_mac_t *list, size_t cnt)
-{
-    int has_positive = 0;
-    int matched_positive = 0;
-    size_t i;
-
-    if (cnt == 0) {
-        return 1;
-    }
-    if (!has_mac) {
-        return 0;
-    }
-    for (i = 0; i < cnt; i++) {
-        int m = memcmp(mac, list[i].addr, 6) == 0;
-        if (list[i].negate) {
-            if (m) {
-                return 0;
-            }
-        } else {
-            has_positive = 1;
-            if (m) {
-                matched_positive = 1;
-            }
-        }
-    }
-    return has_positive ? matched_positive : 1;
-}
-
 int ff_net_port_list_match(uint16_t port, const ff_port_range_t *list,
                            size_t cnt)
 {
@@ -553,13 +507,34 @@ static int ci_strstr(const char *hay, const char *needle)
 
 int ff_net_domain_match(const char *host, const char *pattern)
 {
+    char norm[FF_HOST_MAX];
     size_t hlen, plen;
 
     if (!host || !host[0] || !pattern || !pattern[0]) {
         return 0;
     }
 
+    /* Defensively strip :port and trailing dot */
     hlen = strlen(host);
+    if (hlen >= sizeof(norm)) {
+        hlen = sizeof(norm) - 1;
+    }
+    memcpy(norm, host, hlen);
+    norm[hlen] = '\0';
+    if (norm[0] != '[') {
+        char *colon = strchr(norm, ':');
+        if (colon) {
+            *colon = '\0';
+            hlen = (size_t) (colon - norm);
+        }
+    }
+    while (hlen > 0 && norm[hlen - 1] == '.') {
+        norm[--hlen] = '\0';
+    }
+    if (hlen == 0) {
+        return 0;
+    }
+
     plen = strlen(pattern);
 
     /* Substring wildcard: "*keyword*" */
@@ -570,7 +545,7 @@ int ff_net_domain_match(const char *host, const char *pattern)
         }
         memcpy(sub, pattern + 1, plen - 2);
         sub[plen - 2] = '\0';
-        return ci_strstr(host, sub);
+        return ci_strstr(norm, sub);
     }
 
     /* Prefix wildcard: "*.example.com" or ".example.com" */
@@ -581,24 +556,16 @@ int ff_net_domain_match(const char *host, const char *pattern)
     if (pattern[0] == '.') {
         const char *bare = pattern + 1;
         size_t blen = plen - 1;
-        if (hlen == blen && strcasecmp(host, bare) == 0) {
+        if (hlen == blen && strcasecmp(norm, bare) == 0) {
             return 1;
         }
-        if (hlen > plen && strcasecmp(host + hlen - plen, pattern) == 0) {
+        if (hlen > plen && strcasecmp(norm + hlen - plen, pattern) == 0) {
             return 1;
         }
         return 0;
     }
 
-    /* Exact match (also match host:port by comparing up to ':') */
-    const char *colon = strchr(host, ':');
-    if (colon) {
-        size_t no_port_len = (size_t) (colon - host);
-        if (no_port_len == plen && strncasecmp(host, pattern, plen) == 0) {
-            return 1;
-        }
-    }
-    return strcasecmp(host, pattern) == 0;
+    return strcasecmp(norm, pattern) == 0;
 }
 
 int ff_net_domain_list_match(const char *host,

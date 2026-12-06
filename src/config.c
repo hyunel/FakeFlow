@@ -1,5 +1,5 @@
 /*
- * config.c - FakeFlow (merged & refactored from FakeHTTP & FakeSIP)
+ * config.c - FakeFlow Netfilter-aligned configuration loader & validator
  *
  * Original works Copyright (C) 2025  MikeWang000000
  *
@@ -31,24 +31,31 @@
 #include "logging.h"
 #include "netutil.h"
 #include "proto.h"
-#include "rule.h"
+
+#define TCP_ONLY_PROTOS                                          \
+    (FF_PROTO_RAW | FF_PROTO_HTTP | FF_PROTO_TLS | FF_PROTO_BT | \
+     FF_PROTO_SSH | FF_PROTO_RTMP | FF_PROTO_RTSP | FF_PROTO_IPERF3)
+#define UDP_ONLY_PROTOS                                                  \
+    (FF_PROTO_UDP_RAW | FF_PROTO_BT_UTP | FF_PROTO_BT_DHT |              \
+     FF_PROTO_WIREGUARD | FF_PROTO_RTP | FF_PROTO_STUN | FF_PROTO_QUIC | \
+     FF_PROTO_DNS)
 
 void ff_config_init_defaults(ff_config_t *cfg)
 {
     memset(cfg, 0, sizeof(*cfg));
+    cfg->mode = FF_MODE_ROUTER;
     cfg->use_ipv4 = 1;
     cfg->use_ipv6 = 1;
     cfg->fw_mode = FF_FW_AUTO;
     cfg->nfq_num = 512;
     cfg->fwmark = 0x8000;
     cfg->fwmask = 0x8000;
+    cfg->ctmark_done = 0x00800000U;
     cfg->ttl = 2;
     cfg->repeat = 2;
     cfg->inspect_packets = 6;
     cfg->log_level = FF_LOG_INFO;
 }
-
-/* --- JSON DOM -> ff_config_t mapping --- */
 
 typedef struct {
     char name[FF_NAME_MAX];
@@ -68,23 +75,64 @@ static int parse_u32_str(const char *s, uint32_t *out)
     return 0;
 }
 
+static int parse_l4_str(const char *s, ff_l4_t *out)
+{
+    if (strcasecmp(s, "tcp") == 0) {
+        *out = FF_L4_TCP;
+    } else if (strcasecmp(s, "udp") == 0) {
+        *out = FF_L4_UDP;
+    } else if (strcasecmp(s, "any") == 0 || strcasecmp(s, "both") == 0) {
+        *out = FF_L4_ANY;
+    } else {
+        return -1;
+    }
+    return 0;
+}
+
+typedef int (*str_item_fn)(const char *s, int line, void *ctx,
+                           const char *src);
+
+static int foreach_str(const ff_jval_t *v, str_item_fn fn, void *ctx,
+                       const char *src, const char *field)
+{
+    if (v->type == FF_J_STR) {
+        return fn(v->sval, v->line, ctx, src);
+    }
+    if (v->type == FF_J_ARR) {
+        for (size_t i = 0; i < v->len; i++) {
+            if (v->items[i]->type != FF_J_STR) {
+                FF_ERR("%s:%d: '%s' items must be strings", src,
+                       v->items[i]->line, field);
+                return -1;
+            }
+            if (fn(v->items[i]->sval, v->items[i]->line, ctx, src) < 0) {
+                return -1;
+            }
+        }
+        return 0;
+    }
+    FF_ERR("%s:%d: '%s' must be string or array", src, v->line, field);
+    return -1;
+}
+
 static int parse_port_jval(const ff_jval_t *v, ff_port_range_t *arr,
-                           size_t *cnt, size_t max_cnt, const char *src)
+                           size_t *cnt, size_t max_cnt, int allow_neg,
+                           const char *src)
 {
     if (v->type == FF_J_INT) {
         if (v->ival < 0 || v->ival > 65535 || *cnt >= max_cnt) {
             FF_ERR("%s:%d: invalid port %" PRId64, src, v->line, v->ival);
             return -1;
         }
-        arr[*cnt].min = (uint16_t) v->ival;
-        arr[*cnt].max = (uint16_t) v->ival;
+        arr[*cnt].min = arr[*cnt].max = (uint16_t) v->ival;
         arr[*cnt].negate = 0;
         (*cnt)++;
         return 0;
     }
     if (v->type == FF_J_STR) {
         if (*cnt >= max_cnt ||
-            ff_net_parse_port_range(v->sval, &arr[*cnt]) < 0) {
+            ff_net_parse_port_range(v->sval, &arr[*cnt]) < 0 ||
+            (!allow_neg && arr[*cnt].negate)) {
             FF_ERR("%s:%d: invalid port range '%s'", src, v->line, v->sval);
             return -1;
         }
@@ -92,9 +140,9 @@ static int parse_port_jval(const ff_jval_t *v, ff_port_range_t *arr,
         return 0;
     }
     if (v->type == FF_J_ARR) {
-        size_t i;
-        for (i = 0; i < v->len; i++) {
-            if (parse_port_jval(v->items[i], arr, cnt, max_cnt, src) < 0) {
+        for (size_t i = 0; i < v->len; i++) {
+            if (parse_port_jval(v->items[i], arr, cnt, max_cnt, allow_neg,
+                                src) < 0) {
                 return -1;
             }
         }
@@ -104,39 +152,237 @@ static int parse_port_jval(const ff_jval_t *v, ff_port_range_t *arr,
     return -1;
 }
 
-static int parse_host_jval(const ff_jval_t *v, ff_cidr_t *arr, size_t *cnt,
-                           size_t max_cnt, const char *src)
+typedef struct {
+    ff_cidr_t *arr;
+    size_t *cnt;
+    size_t max;
+    int allow_neg;
+} cidr_list_ctx_t;
+
+static int add_host_item(const char *s, int line, void *ctx, const char *src)
 {
-    if (v->type == FF_J_STR) {
-        if (ff_net_parse_host(v->sval, arr, cnt, max_cnt) < 0) {
-            FF_ERR("%s:%d: invalid host/CIDR '%s'", src, v->line, v->sval);
-            return -1;
-        }
-        return 0;
+    cidr_list_ctx_t *c = (cidr_list_ctx_t *) ctx;
+    size_t before = *c->cnt;
+    if (ff_net_parse_host(s, c->arr, c->cnt, c->max) < 0) {
+        FF_ERR("%s:%d: invalid host/CIDR '%s'", src, line, s);
+        return -1;
     }
-    if (v->type == FF_J_ARR) {
-        size_t i;
-        for (i = 0; i < v->len; i++) {
-            if (parse_host_jval(v->items[i], arr, cnt, max_cnt, src) < 0) {
+    if (!c->allow_neg) {
+        for (size_t i = before; i < *c->cnt; i++) {
+            if (c->arr[i].negate) {
+                FF_ERR("%s:%d: negated CIDR '%s' not allowed here", src, line,
+                       s);
                 return -1;
             }
         }
+    }
+    return 0;
+}
+
+typedef struct {
+    ff_mac_t *arr;
+    size_t *cnt;
+    size_t max;
+} mac_list_ctx_t;
+
+static int add_mac_item(const char *s, int line, void *ctx, const char *src)
+{
+    mac_list_ctx_t *c = (mac_list_ctx_t *) ctx;
+    if (*c->cnt >= c->max || ff_net_parse_mac(s, &c->arr[*c->cnt]) < 0 ||
+        c->arr[*c->cnt].negate) {
+        FF_ERR("%s:%d: invalid MAC '%s'", src, line, s);
+        return -1;
+    }
+    (*c->cnt)++;
+    return 0;
+}
+
+static int add_iface_item(const char *s, int line, void *ctx, const char *src)
+{
+    ff_config_t *cfg = (ff_config_t *) ctx;
+    if (strcasecmp(s, "all") == 0 || strcmp(s, "*") == 0) {
+        cfg->all_wan_ifaces = 1;
         return 0;
     }
-    FF_ERR("%s:%d: expected host/IP string or array", src, v->line);
-    return -1;
+    if (cfg->wan_iface_cnt >= FF_MAX_IFACES || !ff_net_ifname_valid(s)) {
+        FF_ERR("%s:%d: invalid interface '%s'", src, line, s);
+        return -1;
+    }
+    snprintf(cfg->wan_ifaces[cfg->wan_iface_cnt++], 32, "%s", s);
+    return 0;
+}
+
+static int add_proto_item(const char *s, int line, void *ctx, const char *src)
+{
+    uint32_t *mask = (uint32_t *) ctx;
+    uint32_t pm = ff_proto_from_name(s);
+    if (!pm) {
+        FF_ERR("%s:%d: unknown proto '%s'", src, line, s);
+        return -1;
+    }
+    *mask |= pm;
+    return 0;
+}
+
+static int add_domain_item(const char *s, int line, void *ctx, const char *src)
+{
+    ff_rule_t *r = (ff_rule_t *) ctx;
+    if (r->domain_cnt >= FF_MAX_DOMAINS) {
+        FF_ERR("%s:%d: too many domains (max %d)", src, line, FF_MAX_DOMAINS);
+        return -1;
+    }
+    snprintf(r->domains[r->domain_cnt++], FF_HOST_MAX, "%s", s);
+    return 0;
+}
+
+static int parse_network_obj(const ff_jval_t *obj, ff_config_t *cfg,
+                             const char *src)
+{
+    if (obj->type != FF_J_OBJ) {
+        FF_ERR("%s:%d: 'network' must be an object", src, obj->line);
+        return -1;
+    }
+    for (size_t i = 0; i < obj->len; i++) {
+        const char *k = obj->pairs[i].key;
+        const ff_jval_t *v = obj->pairs[i].val;
+
+        if (strcmp(k, "mode") == 0 && v->type == FF_J_STR) {
+            if (strcasecmp(v->sval, "router") == 0)
+                cfg->mode = FF_MODE_ROUTER;
+            else if (strcasecmp(v->sval, "host") == 0)
+                cfg->mode = FF_MODE_HOST;
+            else
+                goto bad;
+        } else if (strcmp(k, "wan_interfaces") == 0) {
+            if (foreach_str(v, add_iface_item, cfg, src, k) < 0)
+                return -1;
+        } else if (strcmp(k, "lan_macs") == 0) {
+            mac_list_ctx_t mc = {cfg->lan_macs, &cfg->lan_mac_cnt,
+                                 FF_MAX_MACS};
+            if (foreach_str(v, add_mac_item, &mc, src, k) < 0)
+                return -1;
+        } else if (strcmp(k, "ipv4") == 0 && v->type == FF_J_BOOL) {
+            cfg->use_ipv4 = v->bval;
+        } else if (strcmp(k, "ipv6") == 0 && v->type == FF_J_BOOL) {
+            cfg->use_ipv6 = v->bval;
+        } else if (strcmp(k, "firewall") == 0 && v->type == FF_J_STR) {
+            if (strcasecmp(v->sval, "auto") == 0)
+                cfg->fw_mode = FF_FW_AUTO;
+            else if (strcasecmp(v->sval, "nft") == 0 ||
+                     strcasecmp(v->sval, "nftables") == 0)
+                cfg->fw_mode = FF_FW_NFT;
+            else if (strcasecmp(v->sval, "iptables") == 0)
+                cfg->fw_mode = FF_FW_IPTABLES;
+            else if (strcasecmp(v->sval, "none") == 0)
+                cfg->fw_mode = FF_FW_NONE;
+            else
+                goto bad;
+        } else if (strcmp(k, "nfq_num") == 0 && v->type == FF_J_INT &&
+                   v->ival >= 0 && v->ival <= 65535) {
+            cfg->nfq_num = (uint32_t) v->ival;
+        } else if (strcmp(k, "fwmark") == 0) {
+            if (v->type == FF_J_INT && v->ival > 0 && v->ival <= UINT32_MAX) {
+                cfg->fwmark = cfg->fwmask = (uint32_t) v->ival;
+            } else if (v->type == FF_J_STR) {
+                const char *slash = strchr(v->sval, '/');
+                if (slash) {
+                    char m1[64];
+                    size_t n1 = (size_t) (slash - v->sval);
+                    if (n1 == 0 || n1 >= sizeof(m1))
+                        goto bad;
+                    memcpy(m1, v->sval, n1);
+                    m1[n1] = '\0';
+                    if (parse_u32_str(m1, &cfg->fwmark) < 0 ||
+                        parse_u32_str(slash + 1, &cfg->fwmask) < 0 ||
+                        cfg->fwmark == 0)
+                        goto bad;
+                } else {
+                    if (parse_u32_str(v->sval, &cfg->fwmark) < 0 ||
+                        cfg->fwmark == 0)
+                        goto bad;
+                    cfg->fwmask = cfg->fwmark;
+                }
+            } else {
+                goto bad;
+            }
+        } else if (strcmp(k, "ctmark") == 0) {
+            uint32_t cm = 0;
+            if (v->type == FF_J_INT && v->ival > 0 && v->ival <= UINT32_MAX) {
+                cm = (uint32_t) v->ival;
+            } else if (v->type == FF_J_STR) {
+                if (parse_u32_str(v->sval, &cm) < 0)
+                    goto bad;
+            } else {
+                goto bad;
+            }
+            if (cm == 0 || (cm & (cm - 1)) != 0) {
+                FF_ERR("%s:%d: ctmark 0x%x must be a single power-of-2 bit "
+                       "(e.g. 0x00800000)",
+                       src, v->line, cm);
+                return -1;
+            }
+            cfg->ctmark_done = cm;
+        } else {
+        bad:
+            FF_ERR("%s:%d: invalid network key/value '%s'", src, v->line, k);
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static int parse_exclude_obj(const ff_jval_t *obj, ff_config_t *cfg,
+                             const char *src)
+{
+    if (obj->type != FF_J_OBJ) {
+        FF_ERR("%s:%d: 'exclude' must be an object", src, obj->line);
+        return -1;
+    }
+    for (size_t i = 0; i < obj->len; i++) {
+        const char *k = obj->pairs[i].key;
+        const ff_jval_t *v = obj->pairs[i].val;
+        if (strcmp(k, "ports") == 0) {
+            if (parse_port_jval(v, cfg->excl_ports, &cfg->excl_port_cnt,
+                                FF_MAX_EXCL_PORTS, 0, src) < 0)
+                return -1;
+        } else if (strcmp(k, "macs") == 0 || strcmp(k, "src_macs") == 0) {
+            mac_list_ctx_t mc = {cfg->excl_macs, &cfg->excl_mac_cnt,
+                                 FF_MAX_MACS};
+            if (foreach_str(v, add_mac_item, &mc, src, k) < 0)
+                return -1;
+        } else if (strcmp(k, "cidrs") == 0) {
+            cidr_list_ctx_t cc = {cfg->excl_cidrs, &cfg->excl_cidr_cnt,
+                                  FF_MAX_CIDRS, 0};
+            if (foreach_str(v, add_host_item, &cc, src, k) < 0)
+                return -1;
+        } else {
+            FF_ERR("%s:%d: unknown exclude key '%s'", src, v->line, k);
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static ff_l4_t decoy_l4_from_type(ff_decoy_type_t t)
+{
+    switch (t) {
+        case FF_DECOY_HTTP:
+        case FF_DECOY_TLS:
+        case FF_DECOY_SSH:
+            return FF_L4_TCP;
+        case FF_DECOY_RTP:
+        case FF_DECOY_QUIC:
+            return FF_L4_UDP;
+        default:
+            return FF_L4_ANY;
+    }
 }
 
 static int parse_decoy_obj(const ff_jval_t *obj, const char *auto_name,
                            ff_config_t *cfg, const char *src)
 {
-    size_t i;
-    if (obj->type != FF_J_OBJ) {
-        FF_ERR("%s:%d: decoy entry must be an object", src, obj->line);
-        return -1;
-    }
-    if (cfg->decoy_cnt >= FF_MAX_DECOYS) {
-        FF_ERR("%s:%d: too many decoys (max %d)", src, obj->line,
+    if (obj->type != FF_J_OBJ || cfg->decoy_cnt >= FF_MAX_DECOYS) {
+        FF_ERR("%s:%d: invalid decoy or max (%d) exceeded", src, obj->line,
                FF_MAX_DECOYS);
         return -1;
     }
@@ -147,9 +393,10 @@ static int parse_decoy_obj(const ff_jval_t *obj, const char *auto_name,
     snprintf(d->name, sizeof(d->name), "%s", auto_name);
     d->rtp_pt = 96;
 
-    for (i = 0; i < obj->len; i++) {
+    for (size_t i = 0; i < obj->len; i++) {
         const char *k = obj->pairs[i].key;
         const ff_jval_t *v = obj->pairs[i].val;
+
         if (strcmp(k, "name") == 0 && v->type == FF_J_STR) {
             snprintf(d->name, sizeof(d->name), "%s", v->sval);
         } else if (strcmp(k, "type") == 0 && v->type == FF_J_STR) {
@@ -201,8 +448,8 @@ static int parse_decoy_obj(const ff_jval_t *obj, const char *auto_name,
         FF_ERR("%s:%d: decoy '%s' missing 'type'", src, obj->line, d->name);
         return -1;
     }
-    if ((d->type == FF_DECOY_HTTP || d->type == FF_DECOY_TLS ||
-         d->type == FF_DECOY_QUIC) &&
+    d->l4 = decoy_l4_from_type(d->type);
+    if ((d->type == FF_DECOY_HTTP || d->type == FF_DECOY_TLS) &&
         d->host[0] == '\0') {
         FF_ERR("%s:%d: decoy '%s' requires 'host' or 'sni'", src, obj->line,
                d->name);
@@ -216,15 +463,14 @@ static int parse_decoy_obj(const ff_jval_t *obj, const char *auto_name,
     return idx;
 }
 
-static int parse_match_obj(const ff_jval_t *m, ff_rule_t *r, const char *src)
+static int parse_match_obj(const ff_jval_t *m, ff_rule_t *r, int allow_l7,
+                           const char *src)
 {
-    size_t i, j;
     if (m->type != FF_J_OBJ) {
         FF_ERR("%s:%d: 'match' must be an object", src, m->line);
         return -1;
     }
-
-    for (i = 0; i < m->len; i++) {
+    for (size_t i = 0; i < m->len; i++) {
         const char *k = m->pairs[i].key;
         const ff_jval_t *v = m->pairs[i].val;
 
@@ -241,115 +487,50 @@ static int parse_match_obj(const ff_jval_t *m, ff_rule_t *r, const char *src)
                 return -1;
             }
         } else if (strcmp(k, "l4") == 0 && v->type == FF_J_STR) {
-            if (strcasecmp(v->sval, "tcp") == 0)
-                r->l4 = FF_L4_TCP;
-            else if (strcasecmp(v->sval, "udp") == 0)
-                r->l4 = FF_L4_UDP;
-            else if (strcasecmp(v->sval, "any") == 0 ||
-                     strcasecmp(v->sval, "both") == 0)
-                r->l4 = FF_L4_ANY;
-            else {
+            if (parse_l4_str(v->sval, &r->l4) < 0) {
                 FF_ERR("%s:%d: invalid l4 '%s'", src, v->line, v->sval);
                 return -1;
             }
         } else if (strcmp(k, "src_host") == 0) {
-            if (parse_host_jval(v, r->src_ips, &r->src_ip_cnt, FF_MAX_CIDRS,
-                                src) < 0)
+            cidr_list_ctx_t cc = {r->src_ips, &r->src_ip_cnt, FF_MAX_CIDRS, 1};
+            if (foreach_str(v, add_host_item, &cc, src, k) < 0)
                 return -1;
         } else if (strcmp(k, "dst_host") == 0) {
-            if (parse_host_jval(v, r->dst_ips, &r->dst_ip_cnt, FF_MAX_CIDRS,
-                                src) < 0)
+            cidr_list_ctx_t cc = {r->dst_ips, &r->dst_ip_cnt, FF_MAX_CIDRS, 1};
+            if (foreach_str(v, add_host_item, &cc, src, k) < 0)
                 return -1;
         } else if (strcmp(k, "host") == 0) {
-            if (parse_host_jval(v, r->any_ips, &r->any_ip_cnt, FF_MAX_CIDRS,
-                                src) < 0)
+            cidr_list_ctx_t cc = {r->any_ips, &r->any_ip_cnt, FF_MAX_CIDRS, 1};
+            if (foreach_str(v, add_host_item, &cc, src, k) < 0)
                 return -1;
-        } else if (strcmp(k, "mac") == 0) {
-            if (v->type == FF_J_STR) {
-                if (r->mac_cnt >= FF_MAX_MACS ||
-                    ff_net_parse_mac(v->sval, &r->macs[r->mac_cnt]) < 0) {
-                    FF_ERR("%s:%d: invalid mac '%s'", src, v->line, v->sval);
-                    return -1;
-                }
-                r->mac_cnt++;
-            } else if (v->type == FF_J_ARR) {
-                for (j = 0; j < v->len; j++) {
-                    if (v->items[j]->type != FF_J_STR ||
-                        r->mac_cnt >= FF_MAX_MACS ||
-                        ff_net_parse_mac(v->items[j]->sval,
-                                         &r->macs[r->mac_cnt]) < 0) {
-                        FF_ERR("%s:%d: invalid mac entry", src,
-                               v->items[j]->line);
-                        return -1;
-                    }
-                    r->mac_cnt++;
-                }
-            } else {
-                FF_ERR("%s:%d: 'mac' must be string or array", src, v->line);
-                return -1;
-            }
         } else if (strcmp(k, "src_port") == 0) {
             if (parse_port_jval(v, r->src_ports, &r->src_port_cnt,
-                                FF_MAX_PORTS, src) < 0)
+                                FF_MAX_PORTS, 1, src) < 0)
                 return -1;
         } else if (strcmp(k, "dst_port") == 0) {
             if (parse_port_jval(v, r->dst_ports, &r->dst_port_cnt,
-                                FF_MAX_PORTS, src) < 0)
+                                FF_MAX_PORTS, 1, src) < 0)
                 return -1;
         } else if (strcmp(k, "port") == 0) {
             if (parse_port_jval(v, r->any_ports, &r->any_port_cnt,
-                                FF_MAX_PORTS, src) < 0)
+                                FF_MAX_PORTS, 1, src) < 0)
                 return -1;
         } else if (strcmp(k, "proto") == 0) {
-            if (v->type == FF_J_STR) {
-                uint32_t pm = ff_proto_from_name(v->sval);
-                if (!pm) {
-                    FF_ERR("%s:%d: unknown proto '%s'", src, v->line, v->sval);
-                    return -1;
-                }
-                r->proto_mask |= pm;
-            } else if (v->type == FF_J_ARR) {
-                for (j = 0; j < v->len; j++) {
-                    if (v->items[j]->type != FF_J_STR) {
-                        FF_ERR("%s:%d: proto item must be string", src,
-                               v->items[j]->line);
-                        return -1;
-                    }
-                    uint32_t pm = ff_proto_from_name(v->items[j]->sval);
-                    if (!pm) {
-                        FF_ERR("%s:%d: unknown proto '%s'", src,
-                               v->items[j]->line, v->items[j]->sval);
-                        return -1;
-                    }
-                    r->proto_mask |= pm;
-                }
-            } else {
-                FF_ERR("%s:%d: 'proto' must be string or array", src, v->line);
+            if (!allow_l7) {
+                FF_ERR("%s:%d: 'proto' is only allowed in policies.payload",
+                       src, v->line);
                 return -1;
             }
+            if (foreach_str(v, add_proto_item, &r->proto_mask, src, k) < 0)
+                return -1;
         } else if (strcmp(k, "domain") == 0) {
-            if (v->type == FF_J_STR) {
-                if (r->domain_cnt >= FF_MAX_DOMAINS) {
-                    return -1;
-                }
-                snprintf(r->domains[r->domain_cnt++], FF_HOST_MAX, "%s",
-                         v->sval);
-            } else if (v->type == FF_J_ARR) {
-                for (j = 0; j < v->len; j++) {
-                    if (v->items[j]->type != FF_J_STR ||
-                        r->domain_cnt >= FF_MAX_DOMAINS) {
-                        FF_ERR("%s:%d: invalid domain entry", src,
-                               v->items[j]->line);
-                        return -1;
-                    }
-                    snprintf(r->domains[r->domain_cnt++], FF_HOST_MAX, "%s",
-                             v->items[j]->sval);
-                }
-            } else {
-                FF_ERR("%s:%d: 'domain' must be string or array", src,
-                       v->line);
+            if (!allow_l7) {
+                FF_ERR("%s:%d: 'domain' is only allowed in policies.payload",
+                       src, v->line);
                 return -1;
             }
+            if (foreach_str(v, add_domain_item, r, src, k) < 0)
+                return -1;
         } else {
             FF_ERR("%s:%d: unknown match key '%s'", src, v->line, k);
             return -1;
@@ -358,110 +539,84 @@ static int parse_match_obj(const ff_jval_t *m, ff_rule_t *r, const char *src)
     return 0;
 }
 
-static int append_decoy_group(ff_rule_t *r, const char *gname,
-                              const decoy_group_t *groups, size_t group_cnt,
-                              const char *src, int line)
+static int append_decoy_ref(ff_rule_t *r, const ff_jval_t *v, size_t sub_idx,
+                            ff_config_t *cfg, const decoy_group_t *groups,
+                            size_t group_cnt, const char *src)
 {
-    size_t i, j;
-    for (i = 0; i < group_cnt; i++) {
-        if (strcmp(groups[i].name, gname) == 0) {
-            for (j = 0; j < groups[i].cnt; j++) {
-                if (r->decoy_cnt >= FF_MAX_RULE_DECOYS) {
-                    FF_ERR("%s:%d: too many decoys in rule '%s'", src, line,
-                           r->name);
-                    return -1;
+    if (v->type == FF_J_STR) {
+        for (size_t i = 0; i < group_cnt; i++) {
+            if (strcmp(groups[i].name, v->sval) == 0) {
+                for (size_t j = 0; j < groups[i].cnt; j++) {
+                    if (r->decoy_cnt >= FF_MAX_RULE_DECOYS) {
+                        FF_ERR("%s:%d: too many decoys in rule '%s'", src,
+                               v->line, r->name);
+                        return -1;
+                    }
+                    r->decoy_indices[r->decoy_cnt++] = groups[i].indices[j];
                 }
-                r->decoy_indices[r->decoy_cnt++] = groups[i].indices[j];
+                return 0;
             }
-            return 0;
         }
+        FF_ERR("%s:%d: rule '%s' references unknown decoy '%s'", src, v->line,
+               r->name, v->sval);
+        return -1;
     }
-    FF_ERR("%s:%d: rule '%s' references unknown decoy group '%s'", src, line,
-           r->name, gname);
+    if (v->type == FF_J_OBJ) {
+        char aname[FF_NAME_MAX];
+        snprintf(aname, sizeof(aname), "%.40s_d%zu", r->name, sub_idx);
+        int idx = parse_decoy_obj(v, aname, cfg, src);
+        if (idx < 0 || r->decoy_cnt >= FF_MAX_RULE_DECOYS) {
+            return -1;
+        }
+        r->decoy_indices[r->decoy_cnt++] = idx;
+        return 0;
+    }
+    FF_ERR("%s:%d: invalid decoy reference", src, v->line);
     return -1;
 }
 
-static int parse_rule_obj(const ff_jval_t *obj, size_t ridx, ff_config_t *cfg,
-                          const decoy_group_t *groups, size_t group_cnt,
-                          const char *src)
+static int parse_rule_obj(const ff_jval_t *obj, size_t ridx, int is_payload,
+                          ff_config_t *cfg, const decoy_group_t *groups,
+                          size_t group_cnt, const char *src)
 {
-    size_t i, j;
-    if (obj->type != FF_J_OBJ) {
-        FF_ERR("%s:%d: rule must be an object", src, obj->line);
-        return -1;
-    }
-    if (cfg->rule_cnt >= FF_MAX_RULES) {
-        FF_ERR("%s:%d: too many rules (max %d)", src, obj->line, FF_MAX_RULES);
+    ff_rule_t *arr = is_payload ? cfg->payload_rules : cfg->early_rules;
+    size_t *cnt = is_payload ? &cfg->payload_rule_cnt : &cfg->early_rule_cnt;
+
+    if (obj->type != FF_J_OBJ || *cnt >= FF_MAX_RULES) {
+        FF_ERR("%s:%d: invalid rule or max (%d) exceeded", src, obj->line,
+               FF_MAX_RULES);
         return -1;
     }
 
-    ff_rule_t *r = &cfg->rules[cfg->rule_cnt++];
+    ff_rule_t *r = &arr[(*cnt)++];
     memset(r, 0, sizeof(*r));
-    snprintf(r->name, sizeof(r->name), "rule_%zu", ridx);
+    snprintf(r->name, sizeof(r->name), "%s_%zu",
+             is_payload ? "payload" : "early", ridx);
     r->l4 = FF_L4_ANY;
     r->direction = FF_DIR_BOTH;
-    r->trigger = FF_TRIGGER_AUTO;
 
-    for (i = 0; i < obj->len; i++) {
+    for (size_t i = 0; i < obj->len; i++) {
         const char *k = obj->pairs[i].key;
         const ff_jval_t *v = obj->pairs[i].val;
 
         if (strcmp(k, "name") == 0 && v->type == FF_J_STR) {
             snprintf(r->name, sizeof(r->name), "%s", v->sval);
-        } else if (strcmp(k, "trigger") == 0 && v->type == FF_J_STR) {
-            if (strcasecmp(v->sval, "auto") == 0)
-                r->trigger = FF_TRIGGER_AUTO;
-            else if (strcasecmp(v->sval, "handshake") == 0)
-                r->trigger = FF_TRIGGER_HANDSHAKE;
-            else if (strcasecmp(v->sval, "payload") == 0)
-                r->trigger = FF_TRIGGER_PAYLOAD;
-            else {
-                FF_ERR("%s:%d: invalid trigger '%s'", src, v->line, v->sval);
-                return -1;
-            }
         } else if (strcmp(k, "match") == 0) {
-            if (parse_match_obj(v, r, src) < 0) {
+            if (parse_match_obj(v, r, is_payload, src) < 0)
                 return -1;
-            }
         } else if (strcmp(k, "decoy") == 0) {
-            if (v->type == FF_J_STR) {
-                if (append_decoy_group(r, v->sval, groups, group_cnt, src,
-                                       v->line) < 0)
-                    return -1;
-            } else if (v->type == FF_J_OBJ) {
-                int idx = parse_decoy_obj(v, r->name, cfg, src);
-                if (idx < 0 || r->decoy_cnt >= FF_MAX_RULE_DECOYS)
-                    return -1;
-                r->decoy_indices[r->decoy_cnt++] = idx;
-            } else if (v->type == FF_J_ARR) {
-                for (j = 0; j < v->len; j++) {
-                    if (v->items[j]->type == FF_J_STR) {
-                        if (append_decoy_group(r, v->items[j]->sval, groups,
-                                               group_cnt, src,
-                                               v->items[j]->line) < 0)
-                            return -1;
-                    } else if (v->items[j]->type == FF_J_OBJ) {
-                        char aname[FF_NAME_MAX];
-                        snprintf(aname, sizeof(aname), "%.40s_d%zu", r->name,
-                                 j);
-                        int idx = parse_decoy_obj(v->items[j], aname, cfg,
-                                                  src);
-                        if (idx < 0 || r->decoy_cnt >= FF_MAX_RULE_DECOYS)
-                            return -1;
-                        r->decoy_indices[r->decoy_cnt++] = idx;
-                    } else {
-                        FF_ERR("%s:%d: invalid 'decoy' array item", src,
-                               v->items[j]->line);
+            if (v->type == FF_J_ARR) {
+                for (size_t j = 0; j < v->len; j++) {
+                    if (append_decoy_ref(r, v->items[j], j, cfg, groups,
+                                         group_cnt, src) < 0)
                         return -1;
-                    }
                 }
-            } else {
-                FF_ERR("%s:%d: 'decoy' must be name, object, or array", src,
-                       v->line);
+            } else if (append_decoy_ref(r, v, 0, cfg, groups, group_cnt, src) <
+                       0) {
                 return -1;
             }
         } else {
-            FF_ERR("%s:%d: unknown/invalid rule key '%s'", src, v->line, k);
+            FF_ERR("%s:%d: unknown rule key '%s'", src, v->line, k);
             return -1;
         }
     }
@@ -470,20 +625,73 @@ static int parse_rule_obj(const ff_jval_t *obj, size_t ridx, ff_config_t *cfg,
         FF_ERR("%s:%d: rule '%s' requires 'decoy'", src, obj->line, r->name);
         return -1;
     }
-    if (r->trigger == FF_TRIGGER_HANDSHAKE) {
-        if (r->l4 == FF_L4_UDP) {
-            FF_ERR("%s:%d: UDP rule '%s' cannot use 'handshake' trigger", src,
+
+    /* Validate rule L4 against every referenced decoy */
+    for (size_t i = 0; i < r->decoy_cnt; i++) {
+        const ff_decoy_t *d = &cfg->decoys[r->decoy_indices[i]];
+        if (d->l4 == FF_L4_ANY)
+            continue;
+        if (r->l4 == FF_L4_ANY) {
+            FF_ERR(
+                "%s:%d: rule '%s' uses L4-specific decoy '%s'; set match.l4 "
+                "explicitly",
+                src, obj->line, r->name, d->name);
+            return -1;
+        }
+        if (r->l4 != d->l4) {
+            FF_ERR("%s:%d: rule '%s' l4 does not match decoy '%s'", src,
+                   obj->line, r->name, d->name);
+            return -1;
+        }
+    }
+
+    if (is_payload) {
+        if (r->l4 == FF_L4_TCP && r->proto_mask != 0 &&
+            r->proto_mask != FF_PROTO_ANY &&
+            (r->proto_mask & ~UDP_ONLY_PROTOS) == 0) {
+            FF_ERR("%s:%d: TCP rule '%s' only specifies UDP protocols", src,
                    obj->line, r->name);
             return -1;
         }
-        if (ff_rule_needs_l7(r)) {
-            FF_ERR("%s:%d: rule '%s' with 'handshake' trigger cannot match "
-                   "L7 'proto' or 'domain'",
-                   src, obj->line, r->name);
+        if (r->l4 == FF_L4_UDP && r->proto_mask != 0 &&
+            r->proto_mask != FF_PROTO_ANY &&
+            (r->proto_mask & ~TCP_ONLY_PROTOS) == 0) {
+            FF_ERR("%s:%d: UDP rule '%s' only specifies TCP protocols", src,
+                   obj->line, r->name);
             return -1;
         }
-        if (r->l4 == FF_L4_ANY) {
-            r->l4 = FF_L4_TCP;
+        if (r->domain_cnt > 0) {
+            int has_pos_dom = 0;
+            for (size_t i = 0; i < r->domain_cnt; i++) {
+                if (r->domains[i][0] != '!') {
+                    has_pos_dom = 1;
+                    break;
+                }
+            }
+            if (r->proto_mask == 0) {
+                if (r->l4 == FF_L4_UDP) {
+                    FF_ERR("%s:%d: UDP rule '%s' cannot use 'domain' filter "
+                           "(supported: http, tls)",
+                           src, obj->line, r->name);
+                    return -1;
+                }
+                r->proto_mask = FF_PROTO_DOMAIN_MASK;
+            } else if (r->proto_mask != FF_PROTO_ANY) {
+                if ((r->proto_mask & FF_PROTO_DOMAIN_MASK) == 0) {
+                    FF_ERR("%s:%d: rule '%s' has 'domain' filter but none of "
+                           "its 'proto' values support domain extraction "
+                           "(supported: http, tls)",
+                           src, obj->line, r->name);
+                    return -1;
+                }
+                if (has_pos_dom &&
+                    (r->proto_mask & ~FF_PROTO_DOMAIN_MASK) != 0) {
+                    FF_ERR("%s:%d: rule '%s' has positive 'domain' filter "
+                           "combined with non-domain protocols",
+                           src, obj->line, r->name);
+                    return -1;
+                }
+            }
         }
     }
     return 0;
@@ -495,120 +703,28 @@ int ff_config_load_string(const char *text, const char *source_name,
     char err[256];
     ff_jval_t *root = NULL;
     decoy_group_t groups[FF_MAX_DECOYS];
-    size_t group_cnt = 0, i, j;
-    const ff_jval_t *rules_val = NULL;
+    size_t group_cnt = 0;
+    const ff_jval_t *policies_val = NULL;
 
     ff_config_init_defaults(cfg);
     memset(groups, 0, sizeof(groups));
 
     root = ff_jsonc_parse(text, source_name, err, sizeof(err));
-    if (!root) {
-        FF_ERR("%s", err[0] ? err : "JSON parse error");
-        return -1;
-    }
-    if (root->type != FF_J_OBJ) {
-        FF_ERR("%s: root config must be a JSON object", source_name);
+    if (!root || root->type != FF_J_OBJ) {
+        FF_ERR("%s", err[0] ? err : "root config must be a JSON object");
         ff_jsonc_free(root);
         return -1;
     }
 
-    /* Pass 1: parse top-level settings and decoy groups first */
-    for (i = 0; i < root->len; i++) {
+    for (size_t i = 0; i < root->len; i++) {
         const char *k = root->pairs[i].key;
         const ff_jval_t *v = root->pairs[i].val;
 
-        if (strcmp(k, "interfaces") == 0) {
-            if (v->type == FF_J_STR) {
-                if (strcasecmp(v->sval, "all") == 0 ||
-                    strcmp(v->sval, "*") == 0) {
-                    cfg->all_ifaces = 1;
-                } else {
-                    if (cfg->iface_cnt >= FF_MAX_IFACES ||
-                        !ff_net_ifname_valid(v->sval)) {
-                        FF_ERR("%s:%d: invalid or too many interfaces '%s'",
-                               source_name, v->line, v->sval);
-                        goto fail;
-                    }
-                    snprintf(cfg->ifaces[cfg->iface_cnt++], 32, "%s", v->sval);
-                }
-            } else if (v->type == FF_J_ARR) {
-                for (j = 0; j < v->len; j++) {
-                    if (v->items[j]->type != FF_J_STR ||
-                        cfg->iface_cnt >= FF_MAX_IFACES) {
-                        FF_ERR("%s:%d: invalid interface entry", source_name,
-                               v->items[j]->line);
-                        goto fail;
-                    }
-                    if (strcasecmp(v->items[j]->sval, "all") == 0 ||
-                        strcmp(v->items[j]->sval, "*") == 0) {
-                        cfg->all_ifaces = 1;
-                    } else {
-                        if (!ff_net_ifname_valid(v->items[j]->sval)) {
-                            FF_ERR("%s:%d: invalid interface name '%s'",
-                                   source_name, v->items[j]->line,
-                                   v->items[j]->sval);
-                            goto fail;
-                        }
-                        snprintf(cfg->ifaces[cfg->iface_cnt++], 32, "%s",
-                                 v->items[j]->sval);
-                    }
-                }
-            } else {
-                FF_ERR("%s:%d: 'interfaces' must be string or array",
-                       source_name, v->line);
+        if (strcmp(k, "network") == 0) {
+            if (parse_network_obj(v, cfg, source_name) < 0)
                 goto fail;
-            }
-        } else if (strcmp(k, "ipv4") == 0 && v->type == FF_J_BOOL) {
-            cfg->use_ipv4 = v->bval;
-        } else if (strcmp(k, "ipv6") == 0 && v->type == FF_J_BOOL) {
-            cfg->use_ipv6 = v->bval;
-        } else if (strcmp(k, "firewall") == 0 && v->type == FF_J_STR) {
-            if (strcasecmp(v->sval, "auto") == 0)
-                cfg->fw_mode = FF_FW_AUTO;
-            else if (strcasecmp(v->sval, "nft") == 0 ||
-                     strcasecmp(v->sval, "nftables") == 0)
-                cfg->fw_mode = FF_FW_NFT;
-            else if (strcasecmp(v->sval, "iptables") == 0)
-                cfg->fw_mode = FF_FW_IPTABLES;
-            else if (strcasecmp(v->sval, "none") == 0)
-                cfg->fw_mode = FF_FW_NONE;
-            else {
-                FF_ERR("%s:%d: invalid firewall '%s'", source_name, v->line,
-                       v->sval);
-                goto fail;
-            }
-        } else if (strcmp(k, "nfq_num") == 0 && v->type == FF_J_INT &&
-                   v->ival >= 0 && v->ival <= 65535) {
-            cfg->nfq_num = (uint32_t) v->ival;
-        } else if (strcmp(k, "fwmark") == 0) {
-            if (v->type == FF_J_INT && v->ival > 0 && v->ival <= UINT32_MAX) {
-                cfg->fwmark = (uint32_t) v->ival;
-                cfg->fwmask = cfg->fwmark;
-            } else if (v->type == FF_J_STR) {
-                const char *slash = strchr(v->sval, '/');
-                if (slash) {
-                    char m1[64];
-                    size_t n1 = (size_t) (slash - v->sval);
-                    if (n1 == 0 || n1 >= sizeof(m1))
-                        goto bad_kv;
-                    memcpy(m1, v->sval, n1);
-                    m1[n1] = '\0';
-                    if (parse_u32_str(m1, &cfg->fwmark) < 0 ||
-                        parse_u32_str(slash + 1, &cfg->fwmask) < 0 ||
-                        cfg->fwmark == 0)
-                        goto bad_kv;
-                } else {
-                    if (parse_u32_str(v->sval, &cfg->fwmark) < 0 ||
-                        cfg->fwmark == 0)
-                        goto bad_kv;
-                    cfg->fwmask = cfg->fwmark;
-                }
-            } else {
-                goto bad_kv;
-            }
-        } else if (strcmp(k, "nf_ports") == 0) {
-            if (parse_port_jval(v, cfg->nf_ports, &cfg->nf_port_cnt,
-                                FF_MAX_NF_PORTS, source_name) < 0)
+        } else if (strcmp(k, "exclude") == 0) {
+            if (parse_exclude_obj(v, cfg, source_name) < 0)
                 goto fail;
         } else if (strcmp(k, "ttl") == 0 && v->type == FF_J_INT &&
                    v->ival >= 1 && v->ival <= 255) {
@@ -633,7 +749,7 @@ int ff_config_load_string(const char *text, const char *source_name,
         } else if (strcmp(k, "log_file") == 0 && v->type == FF_J_STR) {
             snprintf(cfg->log_file, sizeof(cfg->log_file), "%s", v->sval);
         } else if (strcmp(k, "decoys") == 0 && v->type == FF_J_OBJ) {
-            for (j = 0; j < v->len; j++) {
+            for (size_t j = 0; j < v->len; j++) {
                 const char *gname = v->pairs[j].key;
                 const ff_jval_t *gval = v->pairs[j].val;
                 if (group_cnt >= FF_MAX_DECOYS) {
@@ -649,8 +765,7 @@ int ff_config_load_string(const char *text, const char *source_name,
                         goto fail;
                     g->indices[g->cnt++] = idx;
                 } else if (gval->type == FF_J_ARR) {
-                    size_t m;
-                    for (m = 0; m < gval->len; m++) {
+                    for (size_t m = 0; m < gval->len; m++) {
                         char aname[FF_NAME_MAX];
                         snprintf(aname, sizeof(aname), "%.40s[%zu]", gname, m);
                         int idx = parse_decoy_obj(gval->items[m], aname, cfg,
@@ -665,8 +780,8 @@ int ff_config_load_string(const char *text, const char *source_name,
                     goto fail;
                 }
             }
-        } else if (strcmp(k, "rules") == 0 && v->type == FF_J_ARR) {
-            rules_val = v;
+        } else if (strcmp(k, "policies") == 0 && v->type == FF_J_OBJ) {
+            policies_val = v;
         } else {
         bad_kv:
             FF_ERR("%s:%d: unknown or invalid top-level key '%s'", source_name,
@@ -675,28 +790,59 @@ int ff_config_load_string(const char *text, const char *source_name,
         }
     }
 
-    /* Pass 2: parse rules after all decoy groups are loaded */
-    if (!rules_val || rules_val->len == 0) {
-        FF_ERR("%s: non-empty 'rules' array is required", source_name);
+    if (!policies_val) {
+        FF_ERR("%s: 'policies' object is required", source_name);
         goto fail;
     }
-    for (i = 0; i < rules_val->len; i++) {
-        if (parse_rule_obj(rules_val->items[i], i, cfg, groups, group_cnt,
-                           source_name) < 0) {
+    for (size_t i = 0; i < policies_val->len; i++) {
+        const char *k = policies_val->pairs[i].key;
+        const ff_jval_t *v = policies_val->pairs[i].val;
+        int is_pay = (strcmp(k, "payload") == 0);
+        if ((!is_pay && strcmp(k, "early") != 0) || v->type != FF_J_ARR) {
+            FF_ERR("%s:%d: policies key must be 'early' or 'payload' array",
+                   source_name, v->line);
             goto fail;
         }
-        if (cfg->rules[cfg->rule_cnt - 1].mac_cnt > 0) {
-            cfg->has_mac_rule = 1;
+        for (size_t j = 0; j < v->len; j++) {
+            if (parse_rule_obj(v->items[j], j, is_pay, cfg, groups, group_cnt,
+                               source_name) < 0)
+                goto fail;
         }
     }
 
-    if (!cfg->use_ipv4 && !cfg->use_ipv6) {
-        FF_ERR("%s: at least one of ipv4 or ipv6 must be true", source_name);
+    if (cfg->early_rule_cnt == 0 && cfg->payload_rule_cnt == 0) {
+        FF_ERR("%s: at least one rule in policies.early or policies.payload "
+               "is required",
+               source_name);
         goto fail;
     }
-    if (!cfg->all_ifaces && cfg->iface_cnt == 0) {
-        FF_ERR("%s: 'interfaces' is required", source_name);
+    if (!cfg->use_ipv4 && !cfg->use_ipv6) {
+        FF_ERR("%s: at least one of network.ipv4 or network.ipv6 must be true",
+               source_name);
         goto fail;
+    }
+    if (cfg->mode == FF_MODE_ROUTER) {
+        if (!cfg->all_wan_ifaces && cfg->wan_iface_cnt == 0) {
+            FF_ERR("%s: network.wan_interfaces is required in router mode",
+                   source_name);
+            goto fail;
+        }
+        if (cfg->all_wan_ifaces && cfg->use_ipv6) {
+            FF_ERR("%s: router mode with ipv6=true requires explicit "
+                   "network.wan_interfaces (cannot use 'all')",
+                   source_name);
+            goto fail;
+        }
+    } else {
+        if (cfg->wan_iface_cnt == 0) {
+            cfg->all_wan_ifaces = 1;
+        }
+        if (cfg->lan_mac_cnt > 0 || cfg->excl_mac_cnt > 0) {
+            FF_ERR("%s: lan_macs / exclude.macs require network.mode = "
+                   "'router'",
+                   source_name);
+            goto fail;
+        }
     }
     if ((cfg->fwmark & cfg->fwmask) != cfg->fwmark) {
         FF_ERR("%s: fwmark 0x%x not covered by fwmask 0x%x", source_name,
@@ -714,58 +860,57 @@ fail:
 
 int ff_config_load_file(const char *path, ff_config_t *cfg)
 {
-    FILE *fp;
-    long sz;
-    char *buf;
-    size_t rd;
-    int res;
-
-    fp = fopen(path, "rb");
+    FILE *fp = fopen(path, "rb");
     if (!fp) {
         FF_ERR("Cannot open config file '%s': %s", path, strerror(errno));
         return -1;
     }
+    long sz;
     if (fseek(fp, 0, SEEK_END) < 0 || (sz = ftell(fp)) < 0 ||
         fseek(fp, 0, SEEK_SET) < 0 || sz > 1024 * 1024) {
         FF_ERR("Invalid config file size: '%s'", path);
         fclose(fp);
         return -1;
     }
-    buf = malloc((size_t) sz + 1);
+    char *buf = malloc((size_t) sz + 1);
     if (!buf) {
         fclose(fp);
         return -1;
     }
-    rd = fread(buf, 1, (size_t) sz, fp);
+    size_t rd = fread(buf, 1, (size_t) sz, fp);
     buf[rd] = '\0';
     fclose(fp);
 
-    res = ff_config_load_string(buf, path, cfg);
+    int res = ff_config_load_string(buf, path, cfg);
     free(buf);
     return res;
 }
 
-void ff_config_dump(const ff_config_t *cfg)
+static void dump_rules(const char *stage, const ff_rule_t *rules, size_t cnt)
 {
-    size_t i;
-    FF_INFO("Config: ipv4=%d ipv6=%d ttl=%u repeat=%d nfq=%" PRIu32
-            " fwmark=0x%" PRIx32 "/0x%" PRIx32 " decoys=%zu rules=%zu",
-            cfg->use_ipv4, cfg->use_ipv6, (unsigned) cfg->ttl, cfg->repeat,
-            cfg->nfq_num, cfg->fwmark, cfg->fwmask, cfg->decoy_cnt,
-            cfg->rule_cnt);
-    for (i = 0; i < cfg->rule_cnt; i++) {
-        const ff_rule_t *r = &cfg->rules[i];
+    for (size_t i = 0; i < cnt; i++) {
+        const ff_rule_t *r = &rules[i];
         FF_INFO(
-            "  Rule[%zu] '%s': dir=%s l4=%s trigger=%s proto_mask=0x%05x "
+            "  [%s:%zu] '%s': dir=%s l4=%s proto=0x%05x domains=%zu "
             "decoys=%zu",
-            i, r->name,
+            stage, i, r->name,
             r->direction == FF_DIR_INBOUND
                 ? "in"
                 : (r->direction == FF_DIR_OUTBOUND ? "out" : "both"),
             r->l4 == FF_L4_TCP ? "tcp" : (r->l4 == FF_L4_UDP ? "udp" : "any"),
-            r->trigger == FF_TRIGGER_HANDSHAKE
-                ? "handshake"
-                : (r->trigger == FF_TRIGGER_PAYLOAD ? "payload" : "auto"),
-            r->proto_mask, r->decoy_cnt);
+            r->proto_mask, r->domain_cnt, r->decoy_cnt);
     }
+}
+
+void ff_config_dump(const ff_config_t *cfg)
+{
+    FF_INFO("Config: mode=%s ipv4=%d ipv6=%d ttl=%u repeat=%d nfq=%" PRIu32
+            " fwmark=0x%" PRIx32 "/0x%" PRIx32 " ctmark=0x%" PRIx32
+            " lan_macs=%zu decoys=%zu early=%zu payload=%zu",
+            cfg->mode == FF_MODE_ROUTER ? "router" : "host", cfg->use_ipv4,
+            cfg->use_ipv6, (unsigned) cfg->ttl, cfg->repeat, cfg->nfq_num,
+            cfg->fwmark, cfg->fwmask, cfg->ctmark_done, cfg->lan_mac_cnt,
+            cfg->decoy_cnt, cfg->early_rule_cnt, cfg->payload_rule_cnt);
+    dump_rules("early", cfg->early_rules, cfg->early_rule_cnt);
+    dump_rules("payload", cfg->payload_rules, cfg->payload_rule_cnt);
 }

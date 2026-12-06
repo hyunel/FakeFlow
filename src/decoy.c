@@ -263,19 +263,9 @@ static int build_quic_initial(const ff_decoy_t *d, uint8_t *buf, size_t buf_sz,
                               size_t *out_len)
 {
     size_t pkt_len = d->packet_size >= 600 ? d->packet_size : 1200;
-    uint8_t tls_ch[600];
-    size_t tls_len = 0;
-
-    if (pkt_len > buf_sz ||
-        build_tls_client_hello(d->host, tls_ch, sizeof(tls_ch), &tls_len) <
-            0 ||
-        tls_len <= 5) {
+    if (pkt_len > buf_sz) {
         return -1;
     }
-    /* RFC 9001: QUIC CRYPTO frames carry raw TLS handshake messages without
-     * the 5-byte TLS record header. */
-    const uint8_t *hs = tls_ch + 5;
-    size_t hs_len = tls_len - 5;
 
     size_t p = 0;
     buf[p++] = 0xC3; /* Long header, Initial, 4B packet number */
@@ -289,25 +279,18 @@ static int build_quic_initial(const ff_decoy_t *d, uint8_t *buf, size_t buf_sz,
     p += 8;
     buf[p++] = 0x00; /* Token length = 0 */
 
-    if (p + 2 + 8 + hs_len > pkt_len) {
-        return -1;
-    }
     size_t rem = pkt_len - p - 2;
     put_be16(buf + p, (uint16_t) (0x4000U | (rem & 0x3FFFU)));
     p += 2;
 
-    put_be32(buf + p, 1); /* Packet number */
-    p += 4;
-    buf[p++] = 0x06; /* CRYPTO frame */
-    buf[p++] = 0x00; /* Offset 0 */
-    put_be16(buf + p, (uint16_t) (0x4000U | (hs_len & 0x3FFFU)));
-    p += 2;
-    memcpy(buf + p, hs, hs_len);
-    p += hs_len;
+    /*
+     * RFC 9001 encrypts the packet number and CRYPTO payload with keys derived
+     * from DCID. DPI heuristics match the QUIC v1 Initial header and size
+     * without verifying AEAD decryption, so fill the encrypted region with
+     * random bytes instead of embedding SHA-256/HKDF/AES-GCM.
+     */
+    ff_net_rand_bytes(buf + p, pkt_len - p);
 
-    if (p < pkt_len) {
-        memset(buf + p, 0, pkt_len - p);
-    }
     *out_len = pkt_len;
     return 0;
 }

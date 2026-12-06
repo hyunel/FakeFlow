@@ -1,5 +1,5 @@
 /*
- * proto.c - FakeFlow (merged & refactored from FakeHTTP & FakeSIP)
+ * proto.c - FakeFlow L7 protocol classifier & domain extractor
  *
  * Original works Copyright (C) 2025  MikeWang000000
  *
@@ -35,6 +35,33 @@ static uint32_t rd_be32(const uint8_t *p)
            ((uint32_t) p[2] << 8) | p[3];
 }
 
+static void normalize_host(char *host)
+{
+    size_t len = strlen(host);
+
+    while (len > 0 && (host[len - 1] == ' ' || host[len - 1] == '\t')) {
+        host[--len] = '\0';
+    }
+    /* Strip :port (handle bracketed IPv6 [::1]:8080 vs hostname:8080) */
+    if (len > 0 && host[0] == '[') {
+        char *rb = strchr(host, ']');
+        if (rb) {
+            rb[1] = '\0';
+            len = strlen(host);
+        }
+    } else {
+        char *colon = strchr(host, ':');
+        if (colon) {
+            *colon = '\0';
+            len = (size_t) (colon - host);
+        }
+    }
+    /* Strip trailing FQDN dot(s) */
+    while (len > 0 && host[len - 1] == '.') {
+        host[--len] = '\0';
+    }
+}
+
 int ff_proto_extract_http_host(const uint8_t *data, size_t len, char *host_out,
                                size_t host_sz)
 {
@@ -58,12 +85,9 @@ int ff_proto_extract_http_host(const uint8_t *data, size_t len, char *host_out,
                    k + 1 < host_sz) {
                 host_out[k++] = (char) data[j++];
             }
-            while (k > 0 &&
-                   (host_out[k - 1] == ' ' || host_out[k - 1] == '\t')) {
-                k--;
-            }
             host_out[k] = '\0';
-            return k > 0 ? 1 : 0;
+            normalize_host(host_out);
+            return host_out[0] != '\0' ? 1 : 0;
         }
         while (i < len && data[i] != '\n') {
             i++;
@@ -139,7 +163,8 @@ static int extract_tls_hs_sni(const uint8_t *hs, size_t len, char *sni_out,
                 if (sp + nlen <= send && nlen > 0 && nlen < sni_sz) {
                     memcpy(sni_out, hs + sp, nlen);
                     sni_out[nlen] = '\0';
-                    return 1;
+                    normalize_host(sni_out);
+                    return sni_out[0] != '\0' ? 1 : 0;
                 }
             }
         }
@@ -238,15 +263,10 @@ static int is_tls_record(const uint8_t *p, size_t len)
         return 0;
     }
     if (p[0] == 0x16) {
-        /* Handshake: ClientHello(1), ServerHello(2), NewSessionTicket(4),
-         * EncryptedExtensions(8), Certificate(11), ServerKeyExchange(12),
-         * ServerHelloDone(14), CertificateVerify(15), ClientKeyExchange(16),
-         * Finished(20) */
         uint8_t ht = p[5];
         return ht == 1 || ht == 2 || ht == 4 || ht == 8 || ht == 11 ||
                ht == 12 || ht == 14 || ht == 15 || ht == 16 || ht == 20;
     }
-    /* ChangeCipherSpec(0x14) or ApplicationData(0x17) */
     if (p[0] == 0x14) {
         return rlen == 1 && p[5] == 0x01;
     }
@@ -261,8 +281,13 @@ static void detect_tcp(const uint8_t *p, size_t len, ff_l7_info_t *out)
     if (is_tls_record(p, len)) {
         out->proto = FF_PROTO_TLS;
         if (p[0] == 0x16 && p[5] == 0x01) {
-            (void) ff_proto_extract_tls_sni(p, len, out->domain,
-                                            sizeof(out->domain));
+            size_t total = 5U + (size_t) rd_be16(p + 3);
+            if (!ff_proto_extract_tls_sni(p, len, out->domain,
+                                          sizeof(out->domain)) &&
+                total > len) {
+                out->need_more = 1;
+                out->expected_len = total;
+            }
         }
         return;
     }
@@ -300,7 +325,6 @@ static void detect_tcp(const uint8_t *p, size_t len, ff_l7_info_t *out)
         return;
     }
 
-    /* RTMP C0+C1 handshake: version 0x03 + 4B timestamp + 4B zero */
     if (len >= 9 && p[0] == 0x03 &&
         (len == 1537 || (p[5] == 0 && p[6] == 0 && p[7] == 0 && p[8] == 0))) {
         out->proto = FF_PROTO_RTMP;
@@ -308,20 +332,6 @@ static void detect_tcp(const uint8_t *p, size_t len, ff_l7_info_t *out)
     }
 
     out->proto = FF_PROTO_RAW;
-}
-
-static void scan_embedded_tls_sni(const uint8_t *p, size_t len, char *sni_out,
-                                  size_t sni_sz)
-{
-    size_t i, limit = len > 256 ? 256 : len;
-    for (i = 0; i + 38 <= limit; i++) {
-        if (p[i] == 0x01 && p[i + 1] == 0x00 && p[i + 4] == 0x03 &&
-            p[i + 5] <= 0x04) {
-            if (extract_tls_hs_sni(p + i, len - i, sni_out, sni_sz)) {
-                return;
-            }
-        }
-    }
 }
 
 static void detect_udp(const uint8_t *p, size_t len, ff_l7_info_t *out)
@@ -353,12 +363,10 @@ static void detect_udp(const uint8_t *p, size_t len, ff_l7_info_t *out)
         uint32_t ver = rd_be32(p + 1);
         if (ver == 0x00000001U || ver == 0x6B3343CFU) {
             out->proto = FF_PROTO_QUIC;
-            scan_embedded_tls_sni(p, len, out->domain, sizeof(out->domain));
             return;
         }
     }
 
-    /* BitTorrent uTP (BEP-29): low nibble ver=1, high nibble type 0..4 */
     if (len >= 20 && (p[0] & 0x0F) == 0x01 && (p[0] >> 4) <= 4 && p[1] <= 2) {
         uint8_t utp_type = p[0] >> 4;
         if (utp_type == 4 || utp_type == 2 || utp_type == 0) {
@@ -476,8 +484,7 @@ const char *ff_proto_to_name(uint32_t proto_bit)
 void ff_proto_detect(ff_l4_t l4, const uint8_t *payload, size_t len,
                      ff_l7_info_t *out)
 {
-    out->proto = FF_PROTO_NONE;
-    out->domain[0] = '\0';
+    memset(out, 0, sizeof(*out));
     if (!payload || len == 0) {
         out->proto = (l4 == FF_L4_UDP) ? FF_PROTO_UDP_RAW : FF_PROTO_RAW;
         return;

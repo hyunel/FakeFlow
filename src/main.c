@@ -1,5 +1,5 @@
 /*
- * main.c - FakeFlow (merged & refactored from FakeHTTP & FakeSIP)
+ * main.c - FakeFlow (Netfilter-native TCP/UDP DPI-aware Obfuscator)
  *
  * Original works Copyright (C) 2025  MikeWang000000
  *
@@ -31,11 +31,11 @@
 #include "config.h"
 #include "decoy.h"
 #include "firewall.h"
-#include "flow.h"
 #include "logging.h"
 #include "netutil.h"
 #include "nfqueue.h"
 #include "rawsend.h"
+#include "reasm.h"
 #include "sysutil.h"
 
 #ifndef VERSION
@@ -58,7 +58,7 @@ static void print_usage(const char *prog)
             "  -h          Show this help\n"
             "\n"
             "FakeFlow v" VERSION
-            " (Unified TCP/UDP DPI-aware Obfuscator, GPLv3)\n",
+            " (Netfilter-native TCP/UDP DPI-aware Obfuscator, GPLv3)\n",
             prog);
 }
 
@@ -121,6 +121,9 @@ int main(int argc, char *argv[])
     }
 
     if (test_only) {
+        if (g_ctx.cfg.log_level < FF_LOG_INFO) {
+            g_ctx.cfg.log_level = FF_LOG_INFO;
+        }
         ff_config_dump(&g_ctx.cfg);
         FF_INFO("Configuration '%s' is valid.", cfg_path);
         return EXIT_SUCCESS;
@@ -143,11 +146,11 @@ int main(int argc, char *argv[])
     FF_INFO("FakeFlow v" VERSION " starting (config=%s)", cfg_path);
     ff_config_dump(&g_ctx.cfg);
 
-    if (ff_flow_setup() < 0) {
+    if (ff_reasm_setup(FF_TLS_REASM_MAX) < 0) {
         goto clean_log;
     }
     if (ff_rawsend_setup() < 0) {
-        goto clean_flow;
+        goto clean_reasm;
     }
     if (ff_nfq_setup() < 0) {
         goto clean_raw;
@@ -174,8 +177,8 @@ clean_nfq:
     ff_nfq_cleanup();
 clean_raw:
     ff_rawsend_cleanup();
-clean_flow:
-    ff_flow_cleanup();
+clean_reasm:
+    ff_reasm_cleanup();
 clean_log:
     ff_log_cleanup();
     return exitcode;

@@ -1,5 +1,5 @@
 /*
- * rule.h - FakeFlow (merged & refactored from FakeHTTP & FakeSIP)
+ * rule.h - FakeFlow layered policy evaluator
  *
  * Original works Copyright (C) 2025  MikeWang000000
  *
@@ -23,20 +23,14 @@
 #include "common.h"
 #include "proto.h"
 
-typedef enum {
-    FF_PHASE_HANDSHAKE = 0,
-    FF_PHASE_PAYLOAD = 1
-} ff_eval_phase_t;
-
 typedef struct {
     ff_l4_t l4;
     ff_dir_t direction;
-    ff_ip_t src_ip;
-    ff_ip_t dst_ip;
+    ff_ip_t
+        src_ip; /* client IP (pre-NAT LAN IP for outbound, remote for in) */
+    ff_ip_t dst_ip; /* server IP (remote for outbound, LAN/local for in) */
     uint16_t src_port;
     uint16_t dst_port;
-    uint8_t mac[6];
-    int has_mac;
     ff_l7_info_t l7;
     int has_l7;
 } ff_match_ctx_t;
@@ -47,9 +41,10 @@ typedef struct {
     int decoy_idx;
 } ff_decision_t;
 
-int ff_rule_needs_l7(const ff_rule_t *r);
-void ff_rule_eval(const ff_config_t *cfg, const ff_match_ctx_t *ctx,
-                  ff_eval_phase_t phase, ff_decision_t *out);
+void ff_rule_eval_early(const ff_config_t *cfg, const ff_match_ctx_t *ctx,
+                        ff_decision_t *out);
+void ff_rule_eval_payload(const ff_config_t *cfg, const ff_match_ctx_t *ctx,
+                          ff_decision_t *out);
 int ff_rule_pick_decoy(const ff_rule_t *rule, const ff_match_ctx_t *ctx);
 
 #endif /* FF_RULE_H */

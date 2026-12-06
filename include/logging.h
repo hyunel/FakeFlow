@@ -1,5 +1,5 @@
 /*
- * logging.h - FakeFlow (merged & refactored from FakeHTTP & FakeSIP)
+ * logging.h - FakeFlow rate-limited logger
  *
  * Original works Copyright (C) 2025  MikeWang000000
  *
