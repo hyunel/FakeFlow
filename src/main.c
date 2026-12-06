@@ -39,7 +39,7 @@
 #include "sysutil.h"
 
 #ifndef VERSION
-#define VERSION "2.0.0"
+#define VERSION "dev"
 #endif
 
 ff_context_t g_ctx;
