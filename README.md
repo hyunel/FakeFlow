@@ -47,7 +47,7 @@ Options:
   -h          Show this help
 ```
 
-See [configs/fakeflow.example.jsonc](configs/fakeflow.example.jsonc) and [configs/unicom-qos.jsonc](configs/unicom-qos.jsonc).
+See [configs/fakeflow.example.jsonc](configs/fakeflow.example.jsonc), [configs/unicom-qos.jsonc](configs/unicom-qos.jsonc), and [docs/unicom-qos-analysis.md](docs/unicom-qos-analysis.md).
 
 
 ## License

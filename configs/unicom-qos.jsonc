@@ -1,5 +1,5 @@
 {
-  // Tuned for Henan Unicom AS4837 upload QoS (DPI at ttl=2)
+  // Tuned for China Unicom upload QoS (DPI at ttl=2); see docs/unicom-qos-analysis.md
   "interfaces": ["pppoe-wan"],
   "ipv4": true,
   "ipv6": true,
