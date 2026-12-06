@@ -5,7 +5,7 @@
   "firewall": "auto",        // auto (nft -> iptables) | nft | iptables | none
   "nfq_num": 512,
   "fwmark": "0x8000",        // optional mask: "0x8000/0x8000"
-  // "nf_ports": [5201, "6881-6889"],
+  "nf_ports": ["!22"],       // optional global port filter (e.g. skip SSH port 22 directly in kernel)
   "ttl": 2,
   "repeat": 2,
   "inspect_packets": 6,
@@ -26,73 +26,47 @@
     "udp_quic":       { "type": "quic", "sni": "www.baidu.com", "size": 1200 }
   },
 
-  // Ordered rules (first match wins). Host filters accept IPv4/IPv6, CIDR, DNS hostnames, and !negation.
+  // Ordered rules (first match injects decoy; unmatched flows are not injected).
+  // Host/port/MAC/domain filters all support !negation (e.g. "!.speedtest.net", "!22").
   "rules": [
-    {
-      "name": "bypass_mgmt_port",
-      "action": "bypass",
-      "match": { "l4": "tcp", "port": [22] }
-    },
-    {
-      "name": "bypass_fast_protos",
-      "action": "bypass",
-      "match": { "proto": ["ssh", "iperf3", "rtp"] }
-    },
-    {
-      "name": "bypass_http_whitelist",
-      "action": "bypass",
-      "match": {
-        "l4": "tcp",
-        "proto": ["http"],
-        "domain": [".speedtest.net", ".speedtest.cn", ".10010.com", ".cloudflare.com", "test.ustc.edu.cn", "www.baidu.com"]
-      }
-    },
-    {
-      "name": "bypass_tls_quic_whitelist",
-      "action": "bypass",
-      "match": {
-        "proto": ["tls", "quic"],
-        "domain": ["*speedtest*", ".10010.com", ".baidu.com"]
-      }
-    },
-    // Example: limit obfuscation to a specific LAN host by MAC (matches both IPv4 & dynamic IPv6)
+    // Example: match a specific LAN host by L2 source MAC in FORWARD
+    // (covers outbound LAN payloads & inbound TCP handshake SYN-ACK across IPv4 & dynamic IPv6)
     // {
     //   "name": "nas_inbound_only",
-    //   "action": "obfuscate",
     //   "trigger": "handshake",
     //   "match": { "direction": "inbound", "l4": "tcp", "mac": ["00:11:22:33:44:55"] },
     //   "decoy": "tls_speedtest"
     // },
     {
       "name": "port5201_tcp",
-      "action": "obfuscate",
       "trigger": "handshake",
       "match": { "direction": "inbound", "l4": "tcp", "port": [5201] },
       "decoy": "tls_speedtest"
     },
     {
       "name": "port5201_udp",
-      "action": "obfuscate",
       "match": { "l4": "udp", "port": [5201], "proto": ["udp_raw", "bt_utp", "bt_dht", "wireguard", "sip", "quic", "dns"] },
       "decoy": "udp_rtp"
     },
     {
       "name": "severe_qos_http",
-      "action": "obfuscate",
       "trigger": "payload",
-      "match": { "direction": "outbound", "l4": "tcp", "proto": ["http"] },
+      "match": {
+        "direction": "outbound",
+        "l4": "tcp",
+        "proto": ["http"],
+        "domain": ["!.speedtest.net", "!.speedtest.cn", "!.10010.com", "!.cloudflare.com", "!test.ustc.edu.cn", "!www.baidu.com"]
+      },
       "decoy": "http_speedtest"
     },
     {
       "name": "severe_qos_tcp",
-      "action": "obfuscate",
       "trigger": "payload",
       "match": { "direction": "outbound", "l4": "tcp", "proto": ["bt", "raw", "sip", "rtmp", "rtsp"] },
       "decoy": "tls_pool"
     },
     {
       "name": "severe_qos_tls_pcdn",
-      "action": "obfuscate",
       "trigger": "payload",
       "match": {
         "l4": "tcp",
@@ -103,8 +77,11 @@
     },
     {
       "name": "severe_qos_udp",
-      "action": "obfuscate",
-      "match": { "l4": "udp", "proto": ["bt_utp", "bt_dht", "wireguard", "sip", "quic", "udp_raw", "dns"] },
+      "match": {
+        "l4": "udp",
+        "proto": ["bt_utp", "bt_dht", "wireguard", "sip", "quic", "udp_raw", "dns"],
+        "domain": ["!*speedtest*", "!.10010.com", "!.baidu.com"]
+      },
       "decoy": "udp_rtp"
     }
   ]

@@ -26,15 +26,27 @@
 #include <linux/if_packet.h>
 #include <linux/netfilter.h>
 #include <linux/netfilter/nfnetlink_queue.h>
+#include <net/if.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 
 #include "common.h"
+#include "firewall.h"
 #include "logging.h"
+#include "netutil.h"
+#include "packet.h"
 #include "rawsend.h"
 #include "sysutil.h"
+
+#ifndef NF_INET_PRE_ROUTING
+#define NF_INET_PRE_ROUTING  0
+#define NF_INET_LOCAL_IN     1
+#define NF_INET_FORWARD      2
+#define NF_INET_LOCAL_OUT    3
+#define NF_INET_POST_ROUTING 4
+#endif
 
 #define NFQ_COPY_LEN 2048
 #define NFQ_RECV_BUF 8192
@@ -57,6 +69,100 @@ static void nfq_accept_now(void *arg)
         a->ret = nfq_set_verdict(a->qh, a->pkt_id, NF_ACCEPT, 0, NULL);
         a->done = 1;
     }
+}
+
+static int iface_pattern_match(const char *ifname, const char *pat)
+{
+    size_t plen = strlen(pat);
+    if (plen > 0 && (pat[plen - 1] == '+' || pat[plen - 1] == '*')) {
+        return strncmp(ifname, pat, plen - 1) == 0;
+    }
+    return strcmp(ifname, pat) == 0;
+}
+
+static int is_configured_wan(uint32_t ifidx)
+{
+    char ifname[IF_NAMESIZE];
+    size_t i;
+    if (!ifidx || !if_indextoname(ifidx, ifname)) {
+        return 0;
+    }
+    for (i = 0; i < g_ctx.cfg.iface_cnt; i++) {
+        if (iface_pattern_match(ifname, g_ctx.cfg.ifaces[i])) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int resolve_direction_and_iface(uint8_t hook, uint32_t iif, uint32_t oif,
+                                       uint8_t *pkt_data, size_t pkt_len,
+                                       struct sockaddr_ll *sll)
+{
+    if (hook == NF_INET_PRE_ROUTING || hook == NF_INET_LOCAL_IN) {
+        if (!iif) {
+            return -1;
+        }
+        sll->sll_pkttype = PACKET_HOST;
+        sll->sll_ifindex = (int) iif;
+        return 0;
+    }
+
+    if (hook == NF_INET_LOCAL_OUT || hook == NF_INET_POST_ROUTING) {
+        if (!oif) {
+            return -1;
+        }
+        sll->sll_pkttype = PACKET_OUTGOING;
+        sll->sll_ifindex = (int) oif;
+        return 0;
+    }
+
+    /* NF_INET_FORWARD: in nftables only LAN->WAN hits forward; in iptables
+     * both WAN->LAN and LAN->WAN hit forward so disambiguate WAN interface. */
+    if (!ff_fw_is_iptables() && g_ctx.cfg.fw_mode != FF_FW_NONE) {
+        if (!oif) {
+            return -1;
+        }
+        sll->sll_pkttype = PACKET_OUTGOING;
+        sll->sll_ifindex = (int) oif;
+        return 0;
+    }
+
+    if (!g_ctx.cfg.all_ifaces) {
+        if (oif && is_configured_wan(oif)) {
+            sll->sll_pkttype = PACKET_OUTGOING;
+            sll->sll_ifindex = (int) oif;
+            return 0;
+        }
+        if (iif && is_configured_wan(iif)) {
+            sll->sll_pkttype = PACKET_HOST;
+            sll->sll_ifindex = (int) iif;
+            return 0;
+        }
+    } else {
+        ff_pkt_meta_t meta;
+        if (ff_pkt_parse(pkt_data, pkt_len, &meta) == 0) {
+            int src_priv = ff_net_ip_is_private(&meta.src_ip);
+            int dst_priv = ff_net_ip_is_private(&meta.dst_ip);
+            if (dst_priv && !src_priv && iif) {
+                sll->sll_pkttype = PACKET_HOST;
+                sll->sll_ifindex = (int) iif;
+                return 0;
+            }
+        }
+    }
+
+    if (oif) {
+        sll->sll_pkttype = PACKET_OUTGOING;
+        sll->sll_ifindex = (int) oif;
+        return 0;
+    }
+    if (iif) {
+        sll->sll_pkttype = PACKET_HOST;
+        sll->sll_ifindex = (int) iif;
+        return 0;
+    }
+    return -1;
 }
 
 static int nfq_cb(struct nfq_q_handle *qh, struct nfgenmsg *nfmsg,
@@ -89,13 +195,8 @@ static int nfq_cb(struct nfq_q_handle *qh, struct nfgenmsg *nfmsg,
     memset(&sll, 0, sizeof(sll));
     sll.sll_family = AF_PACKET;
     sll.sll_protocol = ph->hw_protocol;
-    if (oif) {
-        sll.sll_pkttype = PACKET_OUTGOING;
-        sll.sll_ifindex = (int) oif;
-    } else if (iif) {
-        sll.sll_pkttype = PACKET_HOST;
-        sll.sll_ifindex = (int) iif;
-    } else {
+    if (resolve_direction_and_iface(ph->hook, iif, oif, pkt_data,
+                                    (size_t) pkt_len, &sll) < 0) {
         return nfq_set_verdict(qh, pkt_id, NF_ACCEPT, 0, NULL);
     }
 

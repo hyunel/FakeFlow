@@ -44,10 +44,10 @@ typedef struct {
 typedef struct {
     int matched;
     int rule_idx;
-    ff_action_t action;
     int decoy_idx;
 } ff_decision_t;
 
+int ff_rule_needs_l7(const ff_rule_t *r);
 void ff_rule_eval(const ff_config_t *cfg, const ff_match_ctx_t *ctx,
                   ff_eval_phase_t phase, ff_decision_t *out);
 int ff_rule_pick_decoy(const ff_rule_t *rule, const ff_match_ctx_t *ctx);

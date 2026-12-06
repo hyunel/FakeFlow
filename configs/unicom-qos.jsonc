@@ -20,52 +20,34 @@
 
   "rules": [
     {
-      "name": "bypass_fast",
-      "action": "bypass",
-      "match": { "proto": ["ssh", "iperf3", "rtp"] }
-    },
-    {
-      "name": "bypass_http_wl",
-      "action": "bypass",
+      "name": "severe_http",
+      "trigger": "payload",
       "match": {
         "l4": "tcp",
         "proto": ["http"],
-        "domain": [".speedtest.net", ".speedtest.cn", ".10010.com", ".cloudflare.com", "test.ustc.edu.cn", "www.baidu.com"]
-      }
-    },
-    {
-      "name": "bypass_tls_quic_wl",
-      "action": "bypass",
-      "match": {
-        "proto": ["tls", "quic"],
-        "domain": ["*speedtest*", ".10010.com", ".baidu.com"]
-      }
-    },
-    {
-      "name": "severe_http",
-      "action": "obfuscate",
-      "trigger": "payload",
-      "match": { "l4": "tcp", "proto": ["http"] },
+        "domain": ["!.speedtest.net", "!.speedtest.cn", "!.10010.com", "!.cloudflare.com", "!test.ustc.edu.cn", "!www.baidu.com"]
+      },
       "decoy": "http_speedtest"
     },
     {
       "name": "severe_tcp",
-      "action": "obfuscate",
       "trigger": "payload",
       "match": { "l4": "tcp", "proto": ["bt", "raw", "sip", "rtmp", "rtsp"] },
       "decoy": "tls_speedtest"
     },
     {
       "name": "severe_tls_pcdn",
-      "action": "obfuscate",
       "trigger": "payload",
       "match": { "l4": "tcp", "proto": ["tls"], "domain": [".bilivideo.com", ".douyinvod.com", ".pcs.baidu.com", "*pcdn*"] },
       "decoy": "tls_speedtest"
     },
     {
       "name": "severe_udp",
-      "action": "obfuscate",
-      "match": { "l4": "udp", "proto": ["bt_utp", "bt_dht", "wireguard", "sip", "quic", "udp_raw"] },
+      "match": {
+        "l4": "udp",
+        "proto": ["bt_utp", "bt_dht", "wireguard", "sip", "quic", "udp_raw"],
+        "domain": ["!*speedtest*", "!.10010.com", "!.baidu.com"]
+      },
       "decoy": "udp_rtp"
     }
   ]

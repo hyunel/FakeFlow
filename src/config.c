@@ -31,6 +31,7 @@
 #include "logging.h"
 #include "netutil.h"
 #include "proto.h"
+#include "rule.h"
 
 void ff_config_init_defaults(ff_config_t *cfg)
 {
@@ -397,7 +398,6 @@ static int parse_rule_obj(const ff_jval_t *obj, size_t ridx, ff_config_t *cfg,
     ff_rule_t *r = &cfg->rules[cfg->rule_cnt++];
     memset(r, 0, sizeof(*r));
     snprintf(r->name, sizeof(r->name), "rule_%zu", ridx);
-    r->action = FF_ACTION_OBFUSCATE;
     r->l4 = FF_L4_ANY;
     r->direction = FF_DIR_BOTH;
     r->trigger = FF_TRIGGER_AUTO;
@@ -408,16 +408,6 @@ static int parse_rule_obj(const ff_jval_t *obj, size_t ridx, ff_config_t *cfg,
 
         if (strcmp(k, "name") == 0 && v->type == FF_J_STR) {
             snprintf(r->name, sizeof(r->name), "%s", v->sval);
-        } else if (strcmp(k, "action") == 0 && v->type == FF_J_STR) {
-            if (strcasecmp(v->sval, "obfuscate") == 0)
-                r->action = FF_ACTION_OBFUSCATE;
-            else if (strcasecmp(v->sval, "bypass") == 0 ||
-                     strcasecmp(v->sval, "pass") == 0)
-                r->action = FF_ACTION_BYPASS;
-            else {
-                FF_ERR("%s:%d: invalid action '%s'", src, v->line, v->sval);
-                return -1;
-            }
         } else if (strcmp(k, "trigger") == 0 && v->type == FF_J_STR) {
             if (strcasecmp(v->sval, "auto") == 0)
                 r->trigger = FF_TRIGGER_AUTO;
@@ -476,10 +466,25 @@ static int parse_rule_obj(const ff_jval_t *obj, size_t ridx, ff_config_t *cfg,
         }
     }
 
-    if (r->action == FF_ACTION_OBFUSCATE && r->decoy_cnt == 0) {
-        FF_ERR("%s:%d: obfuscate rule '%s' requires 'decoy'", src, obj->line,
-               r->name);
+    if (r->decoy_cnt == 0) {
+        FF_ERR("%s:%d: rule '%s' requires 'decoy'", src, obj->line, r->name);
         return -1;
+    }
+    if (r->trigger == FF_TRIGGER_HANDSHAKE) {
+        if (r->l4 == FF_L4_UDP) {
+            FF_ERR("%s:%d: UDP rule '%s' cannot use 'handshake' trigger", src,
+                   obj->line, r->name);
+            return -1;
+        }
+        if (ff_rule_needs_l7(r)) {
+            FF_ERR("%s:%d: rule '%s' with 'handshake' trigger cannot match "
+                   "L7 'proto' or 'domain'",
+                   src, obj->line, r->name);
+            return -1;
+        }
+        if (r->l4 == FF_L4_ANY) {
+            r->l4 = FF_L4_TCP;
+        }
     }
     return 0;
 }
@@ -518,9 +523,10 @@ int ff_config_load_string(const char *text, const char *source_name,
                     strcmp(v->sval, "*") == 0) {
                     cfg->all_ifaces = 1;
                 } else {
-                    if (cfg->iface_cnt >= FF_MAX_IFACES) {
-                        FF_ERR("%s:%d: too many interfaces", source_name,
-                               v->line);
+                    if (cfg->iface_cnt >= FF_MAX_IFACES ||
+                        !ff_net_ifname_valid(v->sval)) {
+                        FF_ERR("%s:%d: invalid or too many interfaces '%s'",
+                               source_name, v->line, v->sval);
                         goto fail;
                     }
                     snprintf(cfg->ifaces[cfg->iface_cnt++], 32, "%s", v->sval);
@@ -533,9 +539,16 @@ int ff_config_load_string(const char *text, const char *source_name,
                                v->items[j]->line);
                         goto fail;
                     }
-                    if (strcasecmp(v->items[j]->sval, "all") == 0) {
+                    if (strcasecmp(v->items[j]->sval, "all") == 0 ||
+                        strcmp(v->items[j]->sval, "*") == 0) {
                         cfg->all_ifaces = 1;
                     } else {
+                        if (!ff_net_ifname_valid(v->items[j]->sval)) {
+                            FF_ERR("%s:%d: invalid interface name '%s'",
+                                   source_name, v->items[j]->line,
+                                   v->items[j]->sval);
+                            goto fail;
+                        }
                         snprintf(cfg->ifaces[cfg->iface_cnt++], 32, "%s",
                                  v->items[j]->sval);
                     }
@@ -672,9 +685,6 @@ int ff_config_load_string(const char *text, const char *source_name,
                            source_name) < 0) {
             goto fail;
         }
-        if (cfg->rules[cfg->rule_cnt - 1].mac_cnt > 0) {
-            cfg->has_mac_rule = 1;
-        }
     }
 
     if (!cfg->use_ipv4 && !cfg->use_ipv6) {
@@ -743,9 +753,9 @@ void ff_config_dump(const ff_config_t *cfg)
     for (i = 0; i < cfg->rule_cnt; i++) {
         const ff_rule_t *r = &cfg->rules[i];
         FF_INFO(
-            "  Rule[%zu] '%s': action=%s dir=%s l4=%s trigger=%s "
-            "proto_mask=0x%05x decoys=%zu",
-            i, r->name, r->action == FF_ACTION_BYPASS ? "bypass" : "obfuscate",
+            "  Rule[%zu] '%s': dir=%s l4=%s trigger=%s proto_mask=0x%05x "
+            "decoys=%zu",
+            i, r->name,
             r->direction == FF_DIR_INBOUND
                 ? "in"
                 : (r->direction == FF_DIR_OUTBOUND ? "out" : "both"),

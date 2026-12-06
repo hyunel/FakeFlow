@@ -59,7 +59,7 @@ int ff_rule_pick_decoy(const ff_rule_t *rule, const ff_match_ctx_t *ctx)
     return rule->decoy_indices[h % rule->decoy_cnt];
 }
 
-static int rule_needs_l7(const ff_rule_t *r)
+int ff_rule_needs_l7(const ff_rule_t *r)
 {
     return (r->proto_mask != 0 && r->proto_mask != FF_PROTO_ANY) ||
            r->domain_cnt > 0;
@@ -81,9 +81,8 @@ static int match_l3_l4(const ff_rule_t *r, const ff_match_ctx_t *ctx)
         !ff_net_cidr_list_match(&ctx->dst_ip, r->dst_ips, r->dst_ip_cnt)) {
         return 0;
     }
-    if (r->any_ip_cnt &&
-        !ff_net_cidr_list_match(&ctx->src_ip, r->any_ips, r->any_ip_cnt) &&
-        !ff_net_cidr_list_match(&ctx->dst_ip, r->any_ips, r->any_ip_cnt)) {
+    if (r->any_ip_cnt && !ff_net_cidr_pair_match(&ctx->src_ip, &ctx->dst_ip,
+                                                 r->any_ips, r->any_ip_cnt)) {
         return 0;
     }
     if (r->mac_cnt &&
@@ -99,9 +98,7 @@ static int match_l3_l4(const ff_rule_t *r, const ff_match_ctx_t *ctx)
         return 0;
     }
     if (r->any_port_cnt &&
-        !ff_net_port_list_match(ctx->src_port, r->any_ports,
-                                r->any_port_cnt) &&
-        !ff_net_port_list_match(ctx->dst_port, r->any_ports,
+        !ff_net_port_pair_match(ctx->src_port, ctx->dst_port, r->any_ports,
                                 r->any_port_cnt)) {
         return 0;
     }
@@ -112,13 +109,13 @@ void ff_rule_eval(const ff_config_t *cfg, const ff_match_ctx_t *ctx,
                   ff_eval_phase_t phase, ff_decision_t *out)
 {
     size_t i;
-    int deferred_bypass = 0;
-    int deferred_obfuscate = 0;
+    int has_deferred = 0;
+    int deferred_decoy_idx = -1;
+    int deferred_conflict = 0;
 
     memset(out, 0, sizeof(*out));
     out->rule_idx = -1;
     out->decoy_idx = -1;
-    out->action = FF_ACTION_BYPASS;
 
     for (i = 0; i < cfg->rule_cnt; i++) {
         const ff_rule_t *r = &cfg->rules[i];
@@ -127,22 +124,21 @@ void ff_rule_eval(const ff_config_t *cfg, const ff_match_ctx_t *ctx,
         }
 
         if (phase == FF_PHASE_HANDSHAKE) {
-            if (r->trigger == FF_TRIGGER_PAYLOAD) {
+            if (r->trigger == FF_TRIGGER_PAYLOAD ||
+                (r->trigger == FF_TRIGGER_AUTO && ff_rule_needs_l7(r))) {
+                int didx = ff_rule_pick_decoy(r, ctx);
+                if (!has_deferred) {
+                    deferred_decoy_idx = didx;
+                } else if (deferred_decoy_idx != didx) {
+                    deferred_conflict = 1;
+                }
+                has_deferred = 1;
                 continue;
             }
             if (r->trigger == FF_TRIGGER_AUTO) {
-                if (rule_needs_l7(r)) {
-                    if (r->action == FF_ACTION_BYPASS) {
-                        deferred_bypass = 1;
-                    } else {
-                        deferred_obfuscate = 1;
-                    }
-                    continue;
-                }
-                /* Defer only if an earlier L7 rule could yield a conflicting
-                 * action */
-                if ((r->action == FF_ACTION_OBFUSCATE && deferred_bypass) ||
-                    (r->action == FF_ACTION_BYPASS && deferred_obfuscate)) {
+                int didx = ff_rule_pick_decoy(r, ctx);
+                if (deferred_conflict ||
+                    (has_deferred && deferred_decoy_idx != didx)) {
                     return;
                 }
             }
@@ -168,10 +164,7 @@ void ff_rule_eval(const ff_config_t *cfg, const ff_match_ctx_t *ctx,
 
         out->matched = 1;
         out->rule_idx = (int) i;
-        out->action = r->action;
-        if (r->action == FF_ACTION_OBFUSCATE) {
-            out->decoy_idx = ff_rule_pick_decoy(r, ctx);
-        }
+        out->decoy_idx = ff_rule_pick_decoy(r, ctx);
         return;
     }
 }

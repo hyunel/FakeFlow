@@ -67,11 +67,6 @@ typedef enum {
 } ff_l4_t;
 
 typedef enum {
-    FF_ACTION_BYPASS = 0,
-    FF_ACTION_OBFUSCATE = 1
-} ff_action_t;
-
-typedef enum {
     FF_TRIGGER_AUTO = 0,
     FF_TRIGGER_HANDSHAKE = 1,
     FF_TRIGGER_PAYLOAD = 2
@@ -153,7 +148,6 @@ typedef struct {
 
 typedef struct {
     char name[FF_NAME_MAX];
-    ff_action_t action;
     ff_l4_t l4;
     ff_dir_t direction;
     ff_trigger_t trigger;
@@ -211,7 +205,6 @@ typedef struct {
 
     ff_rule_t rules[FF_MAX_RULES];
     size_t rule_cnt;
-    int has_mac_rule;
 } ff_config_t;
 
 typedef struct {

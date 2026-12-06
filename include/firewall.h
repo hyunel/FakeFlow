@@ -24,6 +24,6 @@
 
 int ff_fw_setup(ff_config_t *cfg);
 void ff_fw_cleanup(const ff_config_t *cfg);
-int ff_fw_tcp_needs_snat(void);
+int ff_fw_is_iptables(void);
 
 #endif /* FF_FIREWALL_H */
