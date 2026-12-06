@@ -65,7 +65,7 @@
     {
       "name": "severe_udp",
       "action": "obfuscate",
-      "match": { "l4": "udp", "proto": ["bt_utp", "bt_dht", "wireguard", "sip", "quic", "udp_raw", "dns"] },
+      "match": { "l4": "udp", "proto": ["bt_utp", "bt_dht", "wireguard", "sip", "quic", "udp_raw"] },
       "decoy": "udp_rtp"
     }
   ]
