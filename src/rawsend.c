@@ -273,7 +273,8 @@ static void log_action(const char *tag, const ff_pkt_meta_t *m,
 }
 
 static int handle_tcp(struct sockaddr_ll *sll, uint8_t *pkt_data,
-                      size_t pkt_len, ff_pkt_meta_t *m, int *modified)
+                      size_t pkt_len, ff_pkt_meta_t *m, int *modified,
+                      ff_rawsend_accept_fn accept_now, void *accept_arg)
 {
     int is_in_pkt = (sll->sll_pkttype == PACKET_HOST);
     int is_out_pkt = (sll->sll_pkttype == PACKET_OUTGOING);
@@ -385,6 +386,11 @@ static int handle_tcp(struct sockaddr_ll *sll, uint8_t *pkt_data,
             const ff_decoy_t *d = &g_ctx.cfg.decoys[dec.decoy_idx];
             uint32_t seq_new = htonl(ntohl(tcph->seq) + 1);
             int snat = ff_fw_tcp_needs_snat();
+
+            /* Release SYN-ACK first so DPI observes valid handshake order before decoy */
+            if (accept_now) {
+                accept_now(accept_arg);
+            }
             if (inject_tcp_decoy(sll, &m->src_ip, &m->dst_ip, ttl, tcph->source,
                                  tcph->dest, seq_new, tcph->ack_seq, d, repeat,
                                  snat) == 0) {
@@ -396,12 +402,6 @@ static int handle_tcp(struct sockaddr_ll *sll, uint8_t *pkt_data,
                 }
                 log_action("[TCP-HS-IN]", m, g_ctx.cfg.rules[dec.rule_idx].name,
                            d->name, ttl, NULL);
-
-                /* Send original SYN-ACK after decoy so decoy reaches DPI first */
-                if (raw_send_buf(sll, &m->dst_ip, pkt_data, pkt_len, snat) ==
-                    0) {
-                    return NF_DROP;
-                }
             }
             return NF_ACCEPT;
         }
@@ -544,7 +544,8 @@ static int handle_udp(struct sockaddr_ll *sll, ff_pkt_meta_t *m)
 }
 
 int ff_rawsend_handle(struct sockaddr_ll *sll, uint8_t *pkt_data,
-                      size_t pkt_len, int *modified)
+                      size_t pkt_len, int *modified,
+                      ff_rawsend_accept_fn accept_now, void *accept_arg)
 {
     ff_pkt_meta_t meta;
     *modified = 0;
@@ -560,7 +561,8 @@ int ff_rawsend_handle(struct sockaddr_ll *sll, uint8_t *pkt_data,
     }
 
     if (meta.l4_proto == IPPROTO_TCP) {
-        return handle_tcp(sll, pkt_data, pkt_len, &meta, modified);
+        return handle_tcp(sll, pkt_data, pkt_len, &meta, modified, accept_now,
+                          accept_arg);
     }
     if (meta.l4_proto == IPPROTO_UDP) {
         return handle_udp(sll, &meta);

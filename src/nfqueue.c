@@ -43,6 +43,22 @@ static int g_nfq_fd = -1;
 static struct nfq_handle *g_nfq_h = NULL;
 static struct nfq_q_handle *g_nfq_qh = NULL;
 
+typedef struct {
+    struct nfq_q_handle *qh;
+    uint32_t pkt_id;
+    int done;
+    int ret;
+} nfq_accept_ctx_t;
+
+static void nfq_accept_now(void *arg)
+{
+    nfq_accept_ctx_t *a = (nfq_accept_ctx_t *) arg;
+    if (!a->done) {
+        a->ret = nfq_set_verdict(a->qh, a->pkt_id, NF_ACCEPT, 0, NULL);
+        a->done = 1;
+    }
+}
+
 static int nfq_cb(struct nfq_q_handle *qh, struct nfgenmsg *nfmsg,
                   struct nfq_data *nfa, void *data)
 {
@@ -89,7 +105,12 @@ static int nfq_cb(struct nfq_q_handle *qh, struct nfgenmsg *nfmsg,
         memcpy(sll.sll_addr, hwph->hw_addr, sizeof(hwph->hw_addr));
     }
 
-    verdict = ff_rawsend_handle(&sll, pkt_data, (size_t) pkt_len, &modified);
+    nfq_accept_ctx_t actx = {qh, pkt_id, 0, 0};
+    verdict = ff_rawsend_handle(&sll, pkt_data, (size_t) pkt_len, &modified,
+                                nfq_accept_now, &actx);
+    if (actx.done) {
+        return actx.ret;
+    }
     if (verdict < 0) {
         return nfq_set_verdict(qh, pkt_id, NF_ACCEPT, 0, NULL);
     }

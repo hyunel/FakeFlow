@@ -24,9 +24,12 @@
 #include <stddef.h>
 #include <stdint.h>
 
+typedef void (*ff_rawsend_accept_fn)(void *arg);
+
 int ff_rawsend_setup(void);
 void ff_rawsend_cleanup(void);
 int ff_rawsend_handle(struct sockaddr_ll *sll, uint8_t *pkt_data,
-                      size_t pkt_len, int *modified);
+                      size_t pkt_len, int *modified,
+                      ff_rawsend_accept_fn accept_now, void *accept_arg);
 
 #endif /* FF_RAWSEND_H */
