@@ -62,6 +62,7 @@ int ff_log_setup(void)
                    strerror(errno));
             return -1;
         }
+        (void) setvbuf(g_ctx.log_fp, NULL, _IOLBF, 0);
     } else {
         g_ctx.log_fp = stderr;
     }
@@ -79,10 +80,10 @@ void ff_log_cleanup(void)
 void ff_log_msg(ff_log_level_t level, const char *file, unsigned long line,
                 const char *fmt, ...)
 {
+    static time_t last_sec = 0;
+    static char cached_ts[32] = "1970-01-01 00:00:00";
     va_list args;
     time_t now;
-    struct tm tm_buf;
-    char ts[32];
     FILE *fp = g_ctx.log_fp ? g_ctx.log_fp : stderr;
 
     if (level > g_ctx.cfg.log_level) {
@@ -90,11 +91,15 @@ void ff_log_msg(ff_log_level_t level, const char *file, unsigned long line,
     }
 
     now = time(NULL);
-    localtime_r(&now, &tm_buf);
-    strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", &tm_buf);
+    if (now != last_sec) {
+        struct tm tm_buf;
+        localtime_r(&now, &tm_buf);
+        strftime(cached_ts, sizeof(cached_ts), "%Y-%m-%d %H:%M:%S", &tm_buf);
+        last_sec = now;
+    }
 
-    fprintf(fp, "%s [%s] [%s:%lu] ", ts, level_str(level), base_name(file),
-            line);
+    fprintf(fp, "%s [%s] [%s:%lu] ", cached_ts, level_str(level),
+            base_name(file), line);
     va_start(args, fmt);
     vfprintf(fp, fmt, args);
     va_end(args);

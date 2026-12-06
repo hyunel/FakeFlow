@@ -144,8 +144,38 @@ int ff_pkt_parse(uint8_t *pkt_data, size_t pkt_len, ff_pkt_meta_t *meta)
         if (tot_len < pkt_len) {
             pkt_len = tot_len;
         }
+        uint8_t nxt = ip6->ip6_nxt;
+        int ext_hops = 0;
+        while ((nxt == IPPROTO_HOPOPTS || nxt == IPPROTO_ROUTING ||
+                nxt == IPPROTO_FRAGMENT || nxt == IPPROTO_DSTOPTS) &&
+               ext_hops < 6) {
+            if (nxt == IPPROTO_FRAGMENT) {
+                if (pkt_len < l3_len + 8) {
+                    return -1;
+                }
+                const uint8_t *fh = pkt_data + l3_len;
+                uint16_t foff = (uint16_t) (((uint16_t) fh[2] << 8) | fh[3]);
+                if ((foff & 0xFFF8U) != 0) {
+                    return -1; /* Non-first IPv6 fragment */
+                }
+                nxt = fh[0];
+                l3_len += 8;
+            } else {
+                if (pkt_len < l3_len + 8) {
+                    return -1;
+                }
+                const uint8_t *eh = pkt_data + l3_len;
+                size_t elen = ((size_t) eh[1] + 1U) * 8U;
+                if (pkt_len < l3_len + elen) {
+                    return -1;
+                }
+                nxt = eh[0];
+                l3_len += elen;
+            }
+            ext_hops++;
+        }
         meta->family = AF_INET6;
-        meta->l4_proto = ip6->ip6_nxt;
+        meta->l4_proto = nxt;
         meta->ttl = ip6->ip6_hlim;
         meta->src_ip.family = AF_INET6;
         meta->src_ip.u.v6 = ip6->ip6_src;
@@ -178,6 +208,13 @@ int ff_pkt_parse(uint8_t *pkt_data, size_t pkt_len, ff_pkt_meta_t *meta)
             return -1;
         }
         struct udphdr *udph = (struct udphdr *) (pkt_data + l3_len);
+        uint16_t ulen = ntohs(udph->len);
+        if (ulen < sizeof(struct udphdr)) {
+            return -1;
+        }
+        if (l3_len + ulen < pkt_len) {
+            pkt_len = l3_len + ulen;
+        }
         meta->tcph = NULL;
         meta->udph = udph;
         meta->sport = ntohs(udph->source);

@@ -220,13 +220,42 @@ static int is_iperf3_cookie(const uint8_t *p, size_t len)
     return 1;
 }
 
+static int is_tls_record(const uint8_t *p, size_t len)
+{
+    if (len < 6 || p[1] != 0x03 || p[2] > 0x04) {
+        return 0;
+    }
+    uint16_t rlen = rd_be16(p + 3);
+    if (rlen == 0 || rlen > 16640) {
+        return 0;
+    }
+    if (p[0] == 0x16) {
+        /* Handshake: ClientHello(1), ServerHello(2), NewSessionTicket(4),
+         * EncryptedExtensions(8), Certificate(11), ServerKeyExchange(12),
+         * ServerHelloDone(14), CertificateVerify(15), ClientKeyExchange(16),
+         * Finished(20) */
+        uint8_t ht = p[5];
+        return ht == 1 || ht == 2 || ht == 4 || ht == 8 || ht == 11 ||
+               ht == 12 || ht == 14 || ht == 15 || ht == 16 || ht == 20;
+    }
+    /* ChangeCipherSpec(0x14) or ApplicationData(0x17) */
+    if (p[0] == 0x14) {
+        return rlen == 1 && p[5] == 0x01;
+    }
+    if (p[0] == 0x17 && p[2] >= 0x01) {
+        return rlen >= 16;
+    }
+    return 0;
+}
+
 static void detect_tcp(const uint8_t *p, size_t len, ff_l7_info_t *out)
 {
-    if (len >= 6 && p[0] == 0x16 && p[1] == 0x03 && p[2] <= 0x04 &&
-        p[5] == 0x01) {
+    if (is_tls_record(p, len)) {
         out->proto = FF_PROTO_TLS;
-        (void) ff_proto_extract_tls_sni(p, len, out->domain,
-                                        sizeof(out->domain));
+        if (p[0] == 0x16 && p[5] == 0x01) {
+            (void) ff_proto_extract_tls_sni(p, len, out->domain,
+                                            sizeof(out->domain));
+        }
         return;
     }
 
