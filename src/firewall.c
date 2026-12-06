@@ -36,14 +36,12 @@ int ff_fw_is_iptables(void)
     return g_using_iptables;
 }
 
-static const char *const PRIV4[] = {"0.0.0.0/8",      "10.0.0.0/8",
-                                    "100.64.0.0/10",  "127.0.0.0/8",
-                                    "169.254.0.0/16", "172.16.0.0/12",
-                                    "192.168.0.0/16", "224.0.0.0/3"};
-static const char *const PRIV6[] = {"::/127",       "::ffff:0:0/96",
-                                    "64:ff9b::/96", "64:ff9b:1::/48",
-                                    "2002::/16",    "fc00::/7",
-                                    "fe80::/10"};
+static const char *const PRIV4[] = {
+    "0.0.0.0/8",      "10.0.0.0/8",    "100.64.0.0/10",  "127.0.0.0/8",
+    "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16", "224.0.0.0/3"};
+static const char *const PRIV6[] = {
+    "::/127",    "::ffff:0:0/96", "64:ff9b::/96", "64:ff9b:1::/48",
+    "2002::/16", "fc00::/7",      "fe80::/10"};
 
 #define PRIV4_CNT (sizeof(PRIV4) / sizeof(PRIV4[0]))
 #define PRIV6_CNT (sizeof(PRIV6) / sizeof(PRIV6[0]))
@@ -181,7 +179,8 @@ static void analyze_rules(const ff_config_t *cfg, fw_plan_t *p)
                 (r->trigger == FF_TRIGGER_AUTO && !ff_rule_needs_l7(r))) {
                 p->need_tcp_synack = 1;
             }
-            if (r->trigger != FF_TRIGGER_HANDSHAKE) {
+            if (r->trigger == FF_TRIGGER_PAYLOAD ||
+                (r->trigger == FF_TRIGGER_AUTO && ff_rule_needs_l7(r))) {
                 p->need_tcp_pay = 1;
             }
         }
@@ -212,7 +211,8 @@ static size_t count_ports(const ff_port_range_t *list, size_t cnt, int negate)
 }
 
 static int append_nft_ports(char *buf, size_t sz, size_t *off,
-                            const ff_port_range_t *list, size_t cnt, int negate)
+                            const ff_port_range_t *list, size_t cnt,
+                            int negate)
 {
     size_t i, n = 0;
     if (append_fmt(buf, sz, off, "{ ") < 0) {
@@ -352,7 +352,8 @@ static int append_nft_hook_chain(char *buf, size_t sz, size_t *off,
 
 static void nft_cleanup_all(void)
 {
-    char *const c_inet[] = {"nft", "delete", "table", "inet", "fakeflow", NULL};
+    char *const c_inet[] = {"nft",  "delete",   "table",
+                            "inet", "fakeflow", NULL};
     char *const c_ip4[] = {"nft", "delete", "table", "ip", "fakeflow", NULL};
     char *const c_ip6[] = {"nft", "delete", "table", "ip6", "fakeflow", NULL};
     ff_sys_exec(c_inet, 1, NULL);
@@ -503,6 +504,7 @@ static void ipt_cleanup_family(int is_v6)
         {"-F", "FAKEFLOW_S", NULL},
         {"-F", "FAKEFLOW_D", NULL},
         {"-D", "PREROUTING", "-j", "FAKEFLOW_PRE", NULL},
+        {"-D", "PREROUTING", "-j", "FAKEFLOW_IN", NULL},
         {"-D", "PREROUTING", "-j", "FAKEFLOW_S", NULL},
         {"-D", "INPUT", "-j", "FAKEFLOW_IN", NULL},
         {"-D", "FORWARD", "-j", "FAKEFLOW_IN", NULL},
@@ -524,13 +526,29 @@ static void ipt_cleanup_family(int is_v6)
     }
 }
 
+static void normalize_ipt_iface(const char *src, char *dst, size_t sz)
+{
+    size_t len;
+    snprintf(dst, sz, "%s", src);
+    len = strlen(dst);
+    if (len > 0 && dst[len - 1] == '*') {
+        dst[len - 1] = '+';
+    }
+}
+
+/* Return 1 if ports were formatted, 0 if none matched, -1 on limit/buffer
+ * error. */
 static int build_ipt_ports(const ff_port_range_t *list, size_t cnt, int neg,
                            char *buf, size_t sz)
 {
-    size_t i, off = 0, n = 0;
+    size_t i, off = 0, n = 0, slots = 0;
     for (i = 0; i < cnt; i++) {
         if ((list[i].negate ? 1 : 0) != (neg ? 1 : 0)) {
             continue;
+        }
+        slots += (list[i].min == list[i].max) ? 1 : 2;
+        if (slots > 15) { /* xt_multiport hard limit */
+            return -1;
         }
         if (n++ > 0 && append_fmt(buf, sz, &off, ",") < 0) {
             return -1;
@@ -544,7 +562,7 @@ static int build_ipt_ports(const ff_port_range_t *list, size_t cnt, int neg,
             return -1;
         }
     }
-    return n > 0 ? 0 : -1;
+    return n > 0 ? 1 : 0;
 }
 
 static int ipt_setup_family(const ff_config_t *cfg, const fw_plan_t *p,
@@ -576,10 +594,17 @@ static int ipt_setup_family(const ff_config_t *cfg, const fw_plan_t *p,
         {"-I", "PREROUTING", "-j", "FAKEFLOW_PRE", NULL},
         {"-I", "INPUT", "-j", "FAKEFLOW_IN", NULL},
         {"-I", "FORWARD", "-j", "FAKEFLOW_OUT", NULL},
-        {"-I", "FORWARD", "-j", "FAKEFLOW_IN", NULL},
     };
     for (i = 0; i < sizeof(init_seq) / sizeof(init_seq[0]); i++) {
         if (ipt_run(bin, init_seq[i], 0) < 0) {
+            goto fail;
+        }
+    }
+    /* Avoid double-queuing global IPv6 GUA packets on FORWARD when all_ifaces
+     * cannot distinguish WAN from LAN */
+    if (!(cfg->all_ifaces && is_v6)) {
+        char *const hfin[] = {"-I", "FORWARD", "-j", "FAKEFLOW_IN", NULL};
+        if (ipt_run(bin, hfin, 0) < 0) {
             goto fail;
         }
     }
@@ -602,10 +627,10 @@ static int ipt_setup_family(const ff_config_t *cfg, const fw_plan_t *p,
     }
 
     if (cfg->all_ifaces) {
-        char *const li[] = {"-A", "FAKEFLOW_IN", "-i", "lo", "-j", "RETURN",
-                            NULL};
-        char *const lo[] = {"-A", "FAKEFLOW_OUT", "-o", "lo", "-j", "RETURN",
-                            NULL};
+        char *const li[] = {"-A", "FAKEFLOW_IN", "-i", "lo",
+                            "-j", "RETURN",      NULL};
+        char *const lo[] = {"-A", "FAKEFLOW_OUT", "-o", "lo",
+                            "-j", "RETURN",       NULL};
         if (ipt_run(bin, li, 0) < 0 || ipt_run(bin, lo, 0) < 0) {
             goto fail;
         }
@@ -623,19 +648,66 @@ static int ipt_setup_family(const ff_config_t *cfg, const fw_plan_t *p,
 
     if (cfg->all_ifaces) {
         char *const ji[] = {"-A", "FAKEFLOW_IN", "-j", "FAKEFLOW_R", NULL};
-        char *const jo[] = {"-A", "FAKEFLOW_OUT", "-j", "FAKEFLOW_R", NULL};
-        if (ipt_run(bin, ji, 0) < 0 || ipt_run(bin, jo, 0) < 0) {
+        if (ipt_run(bin, ji, 0) < 0) {
             goto fail;
         }
     } else {
         for (i = 0; i < cfg->iface_cnt; i++) {
-            char *const ji[] = {"-A", "FAKEFLOW_IN", "-i",
-                                (char *) cfg->ifaces[i], "-j", "FAKEFLOW_R",
-                                NULL};
-            char *const jo[] = {"-A", "FAKEFLOW_OUT", "-o",
-                                (char *) cfg->ifaces[i], "-j", "FAKEFLOW_R",
-                                NULL};
-            if (ipt_run(bin, ji, 0) < 0 || ipt_run(bin, jo, 0) < 0) {
+            char pat[32];
+            normalize_ipt_iface(cfg->ifaces[i], pat, sizeof(pat));
+            char *const ji[] = {"-A", "FAKEFLOW_IN", "-i", pat,
+                                "-j", "FAKEFLOW_R",  NULL};
+            if (ipt_run(bin, ji, 0) < 0) {
+                goto fail;
+            }
+        }
+    }
+
+    if (p->pos_mac_cnt > 0) {
+        size_t j;
+        for (j = 0; j < p->pos_mac_cnt; j++) {
+            char mstr[24];
+            snprintf(mstr, sizeof(mstr), "%02x:%02x:%02x:%02x:%02x:%02x",
+                     p->pos_macs[j][0], p->pos_macs[j][1], p->pos_macs[j][2],
+                     p->pos_macs[j][3], p->pos_macs[j][4], p->pos_macs[j][5]);
+            if (cfg->all_ifaces) {
+                char *const jo[] = {"-A",  "FAKEFLOW_OUT", "-m",
+                                    "mac", "--mac-source", mstr,
+                                    "-j",  "FAKEFLOW_R",   NULL};
+                if (ipt_run(bin, jo, 0) < 0) {
+                    FF_ERR("%s xt_mac failed (missing xt_mac kernel module?)",
+                           bin);
+                    goto fail;
+                }
+            } else {
+                for (i = 0; i < cfg->iface_cnt; i++) {
+                    char pat[32];
+                    normalize_ipt_iface(cfg->ifaces[i], pat, sizeof(pat));
+                    char *const jo[] = {
+                        "-A",  "FAKEFLOW_OUT", "-o", pat,  "-m",
+                        "mac", "--mac-source", mstr, "-j", "FAKEFLOW_R",
+                        NULL};
+                    if (ipt_run(bin, jo, 0) < 0) {
+                        FF_ERR(
+                            "%s xt_mac failed (missing xt_mac kernel module?)",
+                            bin);
+                        goto fail;
+                    }
+                }
+            }
+        }
+    } else if (cfg->all_ifaces) {
+        char *const jo[] = {"-A", "FAKEFLOW_OUT", "-j", "FAKEFLOW_R", NULL};
+        if (ipt_run(bin, jo, 0) < 0) {
+            goto fail;
+        }
+    } else {
+        for (i = 0; i < cfg->iface_cnt; i++) {
+            char pat[32];
+            normalize_ipt_iface(cfg->ifaces[i], pat, sizeof(pat));
+            char *const jo[] = {"-A", "FAKEFLOW_OUT", "-o", pat,
+                                "-j", "FAKEFLOW_R",   NULL};
+            if (ipt_run(bin, jo, 0) < 0) {
                 goto fail;
             }
         }
@@ -647,27 +719,42 @@ static int ipt_setup_family(const ff_config_t *cfg, const fw_plan_t *p,
         goto fail;
     }
 
-    if (build_ipt_ports(cfg->nf_ports, cfg->nf_port_cnt, 1, neg_ports,
-                        sizeof(neg_ports)) == 0) {
-        char *const nt[] = {"-A",      "FAKEFLOW_R", "-p",        "tcp",
-                            "-m",      "multiport",  "--ports",   neg_ports,
-                            "-j",      "RETURN",     NULL};
-        char *const nu[] = {"-A",      "FAKEFLOW_R", "-p",        "udp",
-                            "-m",      "multiport",  "--ports",   neg_ports,
-                            "-j",      "RETURN",     NULL};
+    int rc_neg = build_ipt_ports(cfg->nf_ports, cfg->nf_port_cnt, 1, neg_ports,
+                                 sizeof(neg_ports));
+    if (rc_neg < 0) {
+        FF_ERR("%s multiport limit exceeded (>15 port slots in negated "
+               "nf_ports); use nftables or reduce port entries",
+               bin);
+        goto fail;
+    }
+    if (rc_neg > 0) {
+        char *const nt[] = {"-A", "FAKEFLOW_R", "-p",      "tcp",
+                            "-m", "multiport",  "--ports", neg_ports,
+                            "-j", "RETURN",     NULL};
+        char *const nu[] = {"-A", "FAKEFLOW_R", "-p",      "udp",
+                            "-m", "multiport",  "--ports", neg_ports,
+                            "-j", "RETURN",     NULL};
         if ((p->need_tcp && ipt_run(bin, nt, 0) < 0) ||
             (p->need_udp && ipt_run(bin, nu, 0) < 0)) {
             goto fail;
         }
     }
-    if (build_ipt_ports(allow_p, allow_cnt, 0, pos_ports, sizeof(pos_ports)) ==
-        0) {
-        char *const pt[] = {"-A",        "FAKEFLOW_R", "-p",    "tcp",
-                            "-m",        "multiport",  "!",     "--ports",
-                            pos_ports,   "-j",         "RETURN", NULL};
-        char *const pu[] = {"-A",        "FAKEFLOW_R", "-p",    "udp",
-                            "-m",        "multiport",  "!",     "--ports",
-                            pos_ports,   "-j",         "RETURN", NULL};
+
+    int rc_pos = build_ipt_ports(allow_p, allow_cnt, 0, pos_ports,
+                                 sizeof(pos_ports));
+    if (rc_pos < 0) {
+        FF_ERR("%s multiport limit exceeded (>15 port slots); use nftables "
+               "or reduce port entries",
+               bin);
+        goto fail;
+    }
+    if (rc_pos > 0) {
+        char *const pt[] = {"-A",      "FAKEFLOW_R", "-p",     "tcp",
+                            "-m",      "multiport",  "!",      "--ports",
+                            pos_ports, "-j",         "RETURN", NULL};
+        char *const pu[] = {"-A",      "FAKEFLOW_R", "-p",     "udp",
+                            "-m",      "multiport",  "!",      "--ports",
+                            pos_ports, "-j",         "RETURN", NULL};
         if ((p->need_tcp && ipt_run(bin, pt, 0) < 0) ||
             (p->need_udp && ipt_run(bin, pu, 0) < 0)) {
             goto fail;
@@ -677,39 +764,29 @@ static int ipt_setup_family(const ff_config_t *cfg, const fw_plan_t *p,
     if (p->need_tcp) {
         const char *syn_m = p->need_tcp_synack ? "SYN,FIN,RST"
                                                : "SYN,ACK,FIN,RST";
-        char *const syn[] = {"-A",      "FAKEFLOW_R",     "-p",
-                             "tcp",     "--tcp-flags",    (char *) syn_m,
-                             "SYN",     "-j",             "NFQUEUE",
-                             "--queue-bypass", "--queue-num", nfq,
-                             NULL};
+        char *const syn[] = {
+            "-A",           "FAKEFLOW_R", "-p", "tcp",     "--tcp-flags",
+            (char *) syn_m, "SYN",        "-j", "NFQUEUE", "--queue-bypass",
+            "--queue-num",  nfq,          NULL};
         if (ipt_run(bin, syn, 0) < 0) {
             goto fail;
         }
         if (p->need_tcp_pay) {
-            char *const cb[] = {"-A",
-                                "FAKEFLOW_R",
-                                "-p",
-                                "tcp",
-                                "--tcp-flags",
-                                "SYN,FIN,RST",
-                                "NONE",
-                                "-m",
-                                "connbytes",
-                                "--connbytes",
-                                tcp_cb,
-                                "--connbytes-dir",
-                                "both",
-                                "--connbytes-mode",
-                                "packets",
-                                "-j",
-                                "NFQUEUE",
-                                "--queue-bypass",
-                                "--queue-num",
-                                nfq,
+            char *const cb[] = {"-A",          "FAKEFLOW_R",
+                                "-p",          "tcp",
+                                "--tcp-flags", "SYN,FIN,RST",
+                                "NONE",        "-m",
+                                "connbytes",   "--connbytes",
+                                tcp_cb,        "--connbytes-dir",
+                                "both",        "--connbytes-mode",
+                                "packets",     "-j",
+                                "NFQUEUE",     "--queue-bypass",
+                                "--queue-num", nfq,
                                 NULL};
             if (ipt_run(bin, cb, 0) < 0) {
-                FF_ERR("%s connbytes failed (missing kmod-ipt-conntrack-extra?)",
-                       bin);
+                FF_ERR(
+                    "%s connbytes failed (missing kmod-ipt-conntrack-extra?)",
+                    bin);
                 goto fail;
             }
         }
@@ -760,6 +837,10 @@ int ff_fw_setup(ff_config_t *cfg)
     if (!plan.need_tcp && !plan.need_udp) {
         FF_WARN("No active rules; firewall queues nothing");
         return 0;
+    }
+    if (cfg->all_ifaces && cfg->use_ipv6) {
+        FF_WARN("interfaces='all' with IPv6 cannot distinguish WAN/LAN GUA; "
+                "specify WAN interfaces explicitly");
     }
 
     if (cfg->fw_mode == FF_FW_NFT) {

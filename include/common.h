@@ -205,6 +205,7 @@ typedef struct {
 
     ff_rule_t rules[FF_MAX_RULES];
     size_t rule_cnt;
+    int has_mac_rule;
 } ff_config_t;
 
 typedef struct {

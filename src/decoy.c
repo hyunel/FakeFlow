@@ -81,17 +81,19 @@ static int build_tls_client_hello(const char *sni_tmpl, uint8_t *buf,
     static const uint8_t ciphers[] = {0x13, 0x01, 0x13, 0x02, 0x13,
                                       0x03, 0xc0, 0x2b, 0xc0, 0x2f,
                                       0xcc, 0xa9, 0xcc, 0xa8};
-    static const uint8_t ext_tail[] = {
-        0x00, 0x2b, 0x00, 0x05, 0x04, 0x03, 0x04, 0x03,
-        0x03, /* supported_versions */
-        0x00, 0x0a, 0x00, 0x06, 0x00, 0x04, 0x00, 0x1d,
-        0x00, 0x17, /* supported_groups */
-        0x00, 0x0d, 0x00, 0x0a, 0x00, 0x08, 0x04, 0x03,
-        0x08, 0x04, 0x04, 0x01, 0x05, 0x03, /* sig_algs */
-        0x00, 0x10, 0x00, 0x0e, 0x00, 0x0c, 0x02, 'h',
-        '2',  0x08, 'h',  't',  't',  'p',  '/',  '1',
-        '.',  '1' /* ALPN */
-    };
+    static const uint8_t
+        ext_tail[] =
+            {
+                0x00, 0x2b, 0x00, 0x05, 0x04, 0x03, 0x04,
+                0x03, 0x03, /* supported_versions */
+                0x00, 0x0a, 0x00, 0x06, 0x00, 0x04, 0x00,
+                0x1d, 0x00, 0x17, /* supported_groups */
+                0x00, 0x0d, 0x00, 0x0a, 0x00, 0x08, 0x04,
+                0x03, 0x08, 0x04, 0x04, 0x01, 0x05, 0x03, /* sig_algs */
+                0x00, 0x10, 0x00, 0x0e, 0x00, 0x0c, 0x02,
+                'h',  '2',  0x08, 'h',  't',  't',  'p',
+                '/',  '1',  '.',  '1' /* ALPN */
+            };
 
     char sni[FF_HOST_MAX];
     resolve_host(sni_tmpl, sni);
@@ -265,12 +267,18 @@ static int build_quic_initial(const ff_decoy_t *d, uint8_t *buf, size_t buf_sz,
     size_t tls_len = 0;
 
     if (pkt_len > buf_sz ||
-        build_tls_client_hello(d->host, tls_ch, sizeof(tls_ch), &tls_len) < 0) {
+        build_tls_client_hello(d->host, tls_ch, sizeof(tls_ch), &tls_len) <
+            0 ||
+        tls_len <= 5) {
         return -1;
     }
+    /* RFC 9001: QUIC CRYPTO frames carry raw TLS handshake messages without
+     * the 5-byte TLS record header. */
+    const uint8_t *hs = tls_ch + 5;
+    size_t hs_len = tls_len - 5;
 
     size_t p = 0;
-    buf[p++] = 0xC3;                /* Long header, Initial, 4B packet number */
+    buf[p++] = 0xC3; /* Long header, Initial, 4B packet number */
     put_be32(buf + p, 0x00000001U); /* QUIC v1 */
     p += 4;
     buf[p++] = 8;
@@ -281,7 +289,7 @@ static int build_quic_initial(const ff_decoy_t *d, uint8_t *buf, size_t buf_sz,
     p += 8;
     buf[p++] = 0x00; /* Token length = 0 */
 
-    if (p + 2 + 8 + tls_len > pkt_len) {
+    if (p + 2 + 8 + hs_len > pkt_len) {
         return -1;
     }
     size_t rem = pkt_len - p - 2;
@@ -292,10 +300,10 @@ static int build_quic_initial(const ff_decoy_t *d, uint8_t *buf, size_t buf_sz,
     p += 4;
     buf[p++] = 0x06; /* CRYPTO frame */
     buf[p++] = 0x00; /* Offset 0 */
-    put_be16(buf + p, (uint16_t) (0x4000U | (tls_len & 0x3FFFU)));
+    put_be16(buf + p, (uint16_t) (0x4000U | (hs_len & 0x3FFFU)));
     p += 2;
-    memcpy(buf + p, tls_ch, tls_len);
-    p += tls_len;
+    memcpy(buf + p, hs, hs_len);
+    p += hs_len;
 
     if (p < pkt_len) {
         memset(buf + p, 0, pkt_len - p);

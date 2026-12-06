@@ -47,6 +47,8 @@ typedef struct {
     ff_ip_t srv_ip;
     uint16_t cli_port;
     uint16_t srv_port;
+    uint8_t src_mac[6];
+    uint8_t has_mac;
     int rule_idx;
     int decoy_idx;
     uint32_t decoys_sent;

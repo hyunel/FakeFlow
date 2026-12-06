@@ -311,8 +311,8 @@ static void log_action(const char *tag, const ff_flow_entry_t *flow,
     ff_net_ip_to_str(&flow->cli_ip, sip);
     ff_net_ip_to_str(&flow->srv_ip, dip);
     if (l7 && l7->proto) {
-        FF_INFO("%s %s:%u -> %s:%u proto=%s%s%s%s rule=%s decoy=%s ttl=%u", tag,
-                sip, flow->cli_port, dip, flow->srv_port,
+        FF_INFO("%s %s:%u -> %s:%u proto=%s%s%s%s rule=%s decoy=%s ttl=%u",
+                tag, sip, flow->cli_port, dip, flow->srv_port,
                 ff_proto_to_name(l7->proto), l7->domain[0] ? "(" : "",
                 l7->domain[0] ? l7->domain : "", l7->domain[0] ? ")" : "",
                 rule ? rule : "-", decoy ? decoy : "-", (unsigned) ttl);
@@ -324,7 +324,8 @@ static void log_action(const char *tag, const ff_flow_entry_t *flow,
 }
 
 static void sync_flow_meta(ff_flow_entry_t *flow, const ff_pkt_meta_t *m,
-                           int is_out_pkt, int is_syn_ack)
+                           int is_out_pkt, int is_syn_ack, int has_src_mac,
+                           const uint8_t src_mac[6])
 {
     if (flow->direction == FF_DIR_NONE) {
         if (is_syn_ack) {
@@ -341,6 +342,10 @@ static void sync_flow_meta(ff_flow_entry_t *flow, const ff_pkt_meta_t *m,
             flow->srv_port = m->dport;
         }
     }
+    if (has_src_mac && !flow->has_mac) {
+        memcpy(flow->src_mac, src_mac, 6);
+        flow->has_mac = 1;
+    }
 }
 
 static void fill_match_ctx(const ff_flow_entry_t *flow, ff_l4_t l4,
@@ -356,6 +361,9 @@ static void fill_match_ctx(const ff_flow_entry_t *flow, ff_l4_t l4,
     mctx->dst_port = flow->srv_port;
     if (has_src_mac) {
         memcpy(mctx->mac, src_mac, 6);
+        mctx->has_mac = 1;
+    } else if (flow->has_mac) {
+        memcpy(mctx->mac, flow->src_mac, 6);
         mctx->has_mac = 1;
     }
 }
@@ -396,10 +404,11 @@ static int handle_tcp(struct sockaddr_ll *sll, uint8_t *pkt_data,
         if (flow) {
             flow->state = FF_FLOW_NEW;
             flow->direction = FF_DIR_NONE;
+            flow->has_mac = 0;
             flow->rule_idx = -1;
             flow->decoy_idx = -1;
             flow->decoys_sent = 0;
-            sync_flow_meta(flow, m, is_out_pkt, 0);
+            sync_flow_meta(flow, m, is_out_pkt, 0, has_src_mac, src_mac);
         }
         *modified = ff_pkt_strip_tfo(pkt_data, pkt_len, m);
         return NF_ACCEPT;
@@ -418,7 +427,7 @@ static int handle_tcp(struct sockaddr_ll *sll, uint8_t *pkt_data,
         if (!flow) {
             return NF_ACCEPT;
         }
-        sync_flow_meta(flow, m, is_out_pkt, 1);
+        sync_flow_meta(flow, m, is_out_pkt, 1, has_src_mac, src_mac);
         if (flow->state != FF_FLOW_NEW) {
             return NF_ACCEPT;
         }
@@ -472,7 +481,7 @@ static int handle_tcp(struct sockaddr_ll *sll, uint8_t *pkt_data,
     if (!flow) {
         return NF_ACCEPT;
     }
-    sync_flow_meta(flow, m, is_out_pkt, 0);
+    sync_flow_meta(flow, m, is_out_pkt, 0, has_src_mac, src_mac);
     if (flow->state != FF_FLOW_NEW) {
         return NF_ACCEPT;
     }
@@ -485,7 +494,8 @@ static int handle_tcp(struct sockaddr_ll *sll, uint8_t *pkt_data,
 
     ff_rule_eval(&g_ctx.cfg, &mctx, FF_PHASE_PAYLOAD, &dec);
     if (!dec.matched) {
-        if (is_out_pkt || mctx.l7.proto != FF_PROTO_RAW) {
+        if (is_out_pkt || ((!g_ctx.cfg.has_mac_rule || flow->has_mac) &&
+                           mctx.l7.proto != FF_PROTO_RAW)) {
             flow->state = FF_FLOW_SKIPPED;
         }
         FF_DBG("[TCP-SKIP] proto=%s domain=%s",
@@ -549,7 +559,7 @@ static int handle_udp(struct sockaddr_ll *sll, ff_pkt_meta_t *m)
     if (!flow) {
         return NF_ACCEPT;
     }
-    sync_flow_meta(flow, m, is_out_pkt, 0);
+    sync_flow_meta(flow, m, is_out_pkt, 0, has_src_mac, src_mac);
     if (flow->state == FF_FLOW_SKIPPED || flow->decoys_sent >= 2) {
         return NF_ACCEPT;
     }
@@ -564,7 +574,8 @@ static int handle_udp(struct sockaddr_ll *sll, ff_pkt_meta_t *m)
 
         ff_rule_eval(&g_ctx.cfg, &mctx, FF_PHASE_PAYLOAD, &dec);
         if (!dec.matched) {
-            if (is_out_pkt || mctx.l7.proto != FF_PROTO_UDP_RAW) {
+            if (is_out_pkt || ((!g_ctx.cfg.has_mac_rule || flow->has_mac) &&
+                               mctx.l7.proto != FF_PROTO_UDP_RAW)) {
                 flow->state = FF_FLOW_SKIPPED;
             }
             FF_DBG("[UDP-SKIP] proto=%s", ff_proto_to_name(l7.proto));

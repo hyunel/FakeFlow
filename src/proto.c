@@ -75,46 +75,44 @@ int ff_proto_extract_http_host(const uint8_t *data, size_t len, char *host_out,
     return 0;
 }
 
-int ff_proto_extract_tls_sni(const uint8_t *data, size_t len, char *sni_out,
-                             size_t sni_sz)
+static int extract_tls_hs_sni(const uint8_t *hs, size_t len, char *sni_out,
+                              size_t sni_sz)
 {
     size_t pos;
 
-    if (!data || len < 43 || !sni_out || sni_sz < 2) {
+    if (!hs || len < 38 || !sni_out || sni_sz < 2) {
         return 0;
     }
     sni_out[0] = '\0';
 
-    if (data[0] != 0x16 || data[1] != 0x03 || data[2] > 0x04 ||
-        data[5] != 0x01) {
+    if (hs[0] != 0x01 || hs[4] != 0x03 || hs[5] > 0x04) {
         return 0;
     }
 
-    pos = 5 + 4 + 2 +
-          32; /* record(5) + hs_hdr(4) + legacy_ver(2) + random(32) */
+    pos = 4 + 2 + 32; /* hs_hdr(4) + legacy_ver(2) + random(32) */
     if (pos >= len) {
         return 0;
     }
 
-    uint8_t sid_len = data[pos++];
+    uint8_t sid_len = hs[pos++];
     pos += sid_len;
     if (pos + 2 > len) {
         return 0;
     }
 
-    uint16_t cs_len = rd_be16(data + pos);
+    uint16_t cs_len = rd_be16(hs + pos);
     pos += 2 + cs_len;
     if (pos + 1 > len) {
         return 0;
     }
 
-    uint8_t comp_len = data[pos++];
+    uint8_t comp_len = hs[pos++];
     pos += comp_len;
     if (pos + 2 > len) {
         return 0;
     }
 
-    uint16_t ext_total = rd_be16(data + pos);
+    uint16_t ext_total = rd_be16(hs + pos);
     pos += 2;
     size_t ext_end = pos + ext_total;
     if (ext_end > len) {
@@ -122,24 +120,24 @@ int ff_proto_extract_tls_sni(const uint8_t *data, size_t len, char *sni_out,
     }
 
     while (pos + 4 <= ext_end) {
-        uint16_t etype = rd_be16(data + pos);
-        uint16_t elen = rd_be16(data + pos + 2);
+        uint16_t etype = rd_be16(hs + pos);
+        uint16_t elen = rd_be16(hs + pos + 2);
         pos += 4;
         if (pos + elen > ext_end) {
             break;
         }
         if (etype == 0x0000 && elen >= 5) { /* SNI extension */
-            uint16_t list_len = rd_be16(data + pos);
+            uint16_t list_len = rd_be16(hs + pos);
             size_t sp = pos + 2;
             size_t send = sp + list_len;
             if (send > pos + elen) {
                 send = pos + elen;
             }
-            if (sp + 3 <= send && data[sp] == 0x00) {
-                uint16_t nlen = rd_be16(data + sp + 1);
+            if (sp + 3 <= send && hs[sp] == 0x00) {
+                uint16_t nlen = rd_be16(hs + sp + 1);
                 sp += 3;
                 if (sp + nlen <= send && nlen > 0 && nlen < sni_sz) {
-                    memcpy(sni_out, data + sp, nlen);
+                    memcpy(sni_out, hs + sp, nlen);
                     sni_out[nlen] = '\0';
                     return 1;
                 }
@@ -148,6 +146,16 @@ int ff_proto_extract_tls_sni(const uint8_t *data, size_t len, char *sni_out,
         pos += elen;
     }
     return 0;
+}
+
+int ff_proto_extract_tls_sni(const uint8_t *data, size_t len, char *sni_out,
+                             size_t sni_sz)
+{
+    if (!data || len < 43 || data[0] != 0x16 || data[1] != 0x03 ||
+        data[2] > 0x04) {
+        return 0;
+    }
+    return extract_tls_hs_sni(data + 5, len - 5, sni_out, sni_sz);
 }
 
 static int is_http_prefix(const uint8_t *p, size_t len)
@@ -306,10 +314,10 @@ static void scan_embedded_tls_sni(const uint8_t *p, size_t len, char *sni_out,
                                   size_t sni_sz)
 {
     size_t i, limit = len > 256 ? 256 : len;
-    for (i = 0; i + 43 <= limit; i++) {
-        if (p[i] == 0x16 && p[i + 1] == 0x03 && p[i + 2] <= 0x04 &&
-            p[i + 5] == 0x01) {
-            if (ff_proto_extract_tls_sni(p + i, len - i, sni_out, sni_sz)) {
+    for (i = 0; i + 38 <= limit; i++) {
+        if (p[i] == 0x01 && p[i + 1] == 0x00 && p[i + 4] == 0x03 &&
+            p[i + 5] <= 0x04) {
+            if (extract_tls_hs_sni(p + i, len - i, sni_out, sni_sz)) {
                 return;
             }
         }

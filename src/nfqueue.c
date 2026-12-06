@@ -82,22 +82,33 @@ static int iface_pattern_match(const char *ifname, const char *pat)
 
 static int is_configured_wan(uint32_t ifidx)
 {
+    /* Kernel ifindex increases monotonically (redial allocates a new index),
+     * so memoizing last WAN/LAN index avoids per-packet if_indextoname(). */
+    static uint32_t last_wan = 0, last_lan = 0;
     char ifname[IF_NAMESIZE];
     size_t i;
-    if (!ifidx || !if_indextoname(ifidx, ifname)) {
+
+    if (!ifidx || ifidx == last_lan) {
         return 0;
     }
-    for (i = 0; i < g_ctx.cfg.iface_cnt; i++) {
-        if (iface_pattern_match(ifname, g_ctx.cfg.ifaces[i])) {
-            return 1;
+    if (ifidx == last_wan) {
+        return 1;
+    }
+    if (if_indextoname(ifidx, ifname)) {
+        for (i = 0; i < g_ctx.cfg.iface_cnt; i++) {
+            if (iface_pattern_match(ifname, g_ctx.cfg.ifaces[i])) {
+                last_wan = ifidx;
+                return 1;
+            }
         }
     }
+    last_lan = ifidx;
     return 0;
 }
 
-static int resolve_direction_and_iface(uint8_t hook, uint32_t iif, uint32_t oif,
-                                       uint8_t *pkt_data, size_t pkt_len,
-                                       struct sockaddr_ll *sll)
+static int resolve_direction_and_iface(uint8_t hook, uint32_t iif,
+                                       uint32_t oif, uint8_t *pkt_data,
+                                       size_t pkt_len, struct sockaddr_ll *sll)
 {
     if (hook == NF_INET_PRE_ROUTING || hook == NF_INET_LOCAL_IN) {
         if (!iif) {
@@ -107,8 +118,8 @@ static int resolve_direction_and_iface(uint8_t hook, uint32_t iif, uint32_t oif,
         sll->sll_ifindex = (int) iif;
         return 0;
     }
-
-    if (hook == NF_INET_LOCAL_OUT || hook == NF_INET_POST_ROUTING) {
+    if (hook == NF_INET_LOCAL_OUT || hook == NF_INET_POST_ROUTING ||
+        (!ff_fw_is_iptables() && g_ctx.cfg.fw_mode != FF_FW_NONE)) {
         if (!oif) {
             return -1;
         }
@@ -117,17 +128,7 @@ static int resolve_direction_and_iface(uint8_t hook, uint32_t iif, uint32_t oif,
         return 0;
     }
 
-    /* NF_INET_FORWARD: in nftables only LAN->WAN hits forward; in iptables
-     * both WAN->LAN and LAN->WAN hit forward so disambiguate WAN interface. */
-    if (!ff_fw_is_iptables() && g_ctx.cfg.fw_mode != FF_FW_NONE) {
-        if (!oif) {
-            return -1;
-        }
-        sll->sll_pkttype = PACKET_OUTGOING;
-        sll->sll_ifindex = (int) oif;
-        return 0;
-    }
-
+    /* iptables FORWARD sees both WAN->LAN and LAN->WAN post-DNAT */
     if (!g_ctx.cfg.all_ifaces) {
         if (oif && is_configured_wan(oif)) {
             sll->sll_pkttype = PACKET_OUTGOING;
@@ -141,17 +142,14 @@ static int resolve_direction_and_iface(uint8_t hook, uint32_t iif, uint32_t oif,
         }
     } else {
         ff_pkt_meta_t meta;
-        if (ff_pkt_parse(pkt_data, pkt_len, &meta) == 0) {
-            int src_priv = ff_net_ip_is_private(&meta.src_ip);
-            int dst_priv = ff_net_ip_is_private(&meta.dst_ip);
-            if (dst_priv && !src_priv && iif) {
-                sll->sll_pkttype = PACKET_HOST;
-                sll->sll_ifindex = (int) iif;
-                return 0;
-            }
+        if (ff_pkt_parse(pkt_data, pkt_len, &meta) == 0 &&
+            ff_net_ip_is_private(&meta.dst_ip) &&
+            !ff_net_ip_is_private(&meta.src_ip) && iif) {
+            sll->sll_pkttype = PACKET_HOST;
+            sll->sll_ifindex = (int) iif;
+            return 0;
         }
     }
-
     if (oif) {
         sll->sll_pkttype = PACKET_OUTGOING;
         sll->sll_ifindex = (int) oif;

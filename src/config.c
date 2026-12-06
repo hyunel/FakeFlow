@@ -685,6 +685,9 @@ int ff_config_load_string(const char *text, const char *source_name,
                            source_name) < 0) {
             goto fail;
         }
+        if (cfg->rules[cfg->rule_cnt - 1].mac_cnt > 0) {
+            cfg->has_mac_rule = 1;
+        }
     }
 
     if (!cfg->use_ipv4 && !cfg->use_ipv6) {
