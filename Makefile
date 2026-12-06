@@ -1,24 +1,25 @@
 CROSS_PREFIX :=
-CC=$(CROSS_PREFIX)gcc
-STRIP=$(CROSS_PREFIX)strip
+CC := $(CROSS_PREFIX)gcc
+STRIP := $(CROSS_PREFIX)strip
 
-PREFIX=/usr/local
-BINDIR=$(PREFIX)/bin
-SRCDIR=src
-INCLUDEDIR=include
-BUILDDIR=build
+PREFIX := /usr/local
+BINDIR := $(PREFIX)/bin
+SRCDIR := src
+INCLUDEDIR := include
+BUILDDIR := build
+
 SRCS := $(wildcard $(SRCDIR)/*.c)
 OBJS := $(patsubst $(SRCDIR)/%.c,$(BUILDDIR)/%.o,$(SRCS))
 
-override CFLAGS+=-std=c99 -I$(INCLUDEDIR) -frandom-seed=fakehttp \
+override CFLAGS += -std=c99 -I$(INCLUDEDIR) -frandom-seed=fakeflow \
 	-pedantic -Wall -Wextra -Wdate-time
-override LDFLAGS+=-lnetfilter_queue -lnfnetlink -lmnl
+override LDFLAGS += -lnetfilter_queue -lnfnetlink -lmnl
 
 ifdef VERSION
 	override CFLAGS += -DVERSION=\"$(VERSION)\"
 endif
 
-FAKEHTTP=$(BUILDDIR)/fakehttp
+TARGET := $(BUILDDIR)/fakeflow
 
 ifeq ($(STATIC), 1)
 	override LDFLAGS += -static
@@ -31,7 +32,7 @@ else
 	override CFLAGS += -O3
 endif
 
-all: $(FAKEHTTP)
+all: $(TARGET)
 
 debug:
 	$(MAKE) DEBUG=1
@@ -48,7 +49,7 @@ $(BUILDDIR)/%.d: $(SRCDIR)/%.c | $(BUILDDIR)
 $(BUILDDIR)/%.o: $(SRCDIR)/%.c | $(BUILDDIR)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(FAKEHTTP): $(OBJS) $(MKS)
+$(TARGET): $(OBJS)
 	$(CC) $(OBJS) -o $@ $(LDFLAGS)
 ifneq ($(DEBUG), 1)
 	$(STRIP) $@
@@ -56,10 +57,10 @@ endif
 
 install: all
 	mkdir -p $(DESTDIR)$(BINDIR)
-	install -m 755 $(FAKEHTTP) $(DESTDIR)$(BINDIR)/fakehttp
+	install -m 755 $(TARGET) $(DESTDIR)$(BINDIR)/fakeflow
 
 uninstall:
-	$(RM) $(DESTDIR)$(BINDIR)/fakehttp
+	$(RM) $(DESTDIR)$(BINDIR)/fakeflow
 
 .PHONY: all debug clean install uninstall
 

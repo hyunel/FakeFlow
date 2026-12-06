@@ -1,7 +1,7 @@
 /*
- * signals.h - FakeHTTP: https://github.com/MikeWang000000/FakeHTTP
+ * decoy.h - FakeFlow (merged & refactored from FakeHTTP & FakeSIP)
  *
- * Copyright (C) 2025  MikeWang000000
+ * Original works Copyright (C) 2025  MikeWang000000
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -17,11 +17,13 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-#ifndef FH_SIGNALS_H
-#define FH_SIGNALS_H
+#ifndef FF_DECOY_H
+#define FF_DECOY_H
 
-int fh_signal_setup(void);
+#include "common.h"
 
-int fh_kill_running(int signal);
+int ff_decoy_setup_all(ff_config_t *cfg);
+int ff_decoy_render(const ff_decoy_t *decoy, uint8_t *out_buf, size_t buf_sz,
+                    size_t *out_len);
 
-#endif /* FH_SIGNALS_H */
+#endif /* FF_DECOY_H */

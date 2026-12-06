@@ -1,7 +1,7 @@
 /*
- * logging.c - FakeHTTP: https://github.com/MikeWang000000/FakeHTTP
+ * logging.c - FakeFlow (merged & refactored from FakeHTTP & FakeSIP)
  *
- * Copyright (C) 2025  MikeWang000000
+ * Original works Copyright (C) 2025  MikeWang000000
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -25,68 +25,89 @@
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
-#include <unistd.h>
 
-#include "globvar.h"
-
-int fh_logger_setup(void)
+static const char *level_str(ff_log_level_t level)
 {
-    if (g_ctx.logpath) {
-        g_ctx.logfp = fopen(g_ctx.logpath, "a");
-        if (!g_ctx.logfp) {
-            g_ctx.logfp = stderr;
-            E("ERROR: fopen(): %s: %s", g_ctx.logpath, strerror(errno));
+    switch (level) {
+        case FF_LOG_ERROR:
+            return "ERR ";
+        case FF_LOG_WARN:
+            return "WARN";
+        case FF_LOG_INFO:
+            return "INFO";
+        case FF_LOG_DEBUG:
+            return "DBG ";
+        default:
+            return "LOG ";
+    }
+}
+
+static const char *base_name(const char *path)
+{
+    const char *p = strrchr(path, '/');
+    if (p) {
+        return p + 1;
+    }
+    p = strrchr(path, '\\');
+    return p ? p + 1 : path;
+}
+
+int ff_log_setup(void)
+{
+    if (g_ctx.cfg.log_file[0] != '\0') {
+        g_ctx.log_fp = fopen(g_ctx.cfg.log_file, "a");
+        if (!g_ctx.log_fp) {
+            g_ctx.log_fp = stderr;
+            FF_ERR("fopen(%s) failed: %s", g_ctx.cfg.log_file, strerror(errno));
             return -1;
         }
     } else {
-        g_ctx.logfp = stderr;
+        g_ctx.log_fp = stderr;
     }
-
     return 0;
 }
 
-
-void fh_logger_cleanup(void)
+void ff_log_cleanup(void)
 {
-    if (g_ctx.logfp && g_ctx.logfp != stderr) {
-        fclose(g_ctx.logfp);
-        g_ctx.logfp = NULL;
+    if (g_ctx.log_fp && g_ctx.log_fp != stderr && g_ctx.log_fp != stdout) {
+        fclose(g_ctx.log_fp);
     }
+    g_ctx.log_fp = stderr;
 }
 
-
-void fh_logger(const char *funcname, const char *filename, unsigned long line,
-               int end, const char *fmt, ...)
+void ff_log_msg(ff_log_level_t level, const char *file, unsigned long line,
+                const char *fmt, ...)
 {
     va_list args;
-    time_t t;
-    char time_buff[32];
-    struct tm *tmi;
+    time_t now;
+    struct tm tm_buf;
+    char ts[32];
+    FILE *fp = g_ctx.log_fp ? g_ctx.log_fp : stderr;
 
-    t = time(NULL);
-    tmi = localtime(&t);
-    strftime(time_buff, sizeof(time_buff), "%Y-%m-%d %H:%M:%S", tmi);
-
-    fprintf(g_ctx.logfp, "%19s [%13s:%03lu] ", time_buff, filename, line);
-    va_start(args, fmt);
-    vfprintf(g_ctx.logfp, fmt, args);
-    va_end(args);
-    fputc('\n', g_ctx.logfp);
-
-    if (end) {
-        fprintf(g_ctx.logfp, "%19s [%13s:%03lu]     at %s()\n", time_buff,
-                filename, line, funcname);
+    if (level > g_ctx.cfg.log_level) {
+        return;
     }
-    fflush(g_ctx.logfp);
+
+    now = time(NULL);
+    localtime_r(&now, &tm_buf);
+    strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", &tm_buf);
+
+    fprintf(fp, "%s [%s] [%s:%lu] ", ts, level_str(level), base_name(file),
+            line);
+    va_start(args, fmt);
+    vfprintf(fp, fmt, args);
+    va_end(args);
+    fputc('\n', fp);
+    fflush(fp);
 }
 
-
-void fh_logger_raw(const char *fmt, ...)
+void ff_log_raw(const char *fmt, ...)
 {
     va_list args;
+    FILE *fp = g_ctx.log_fp ? g_ctx.log_fp : stderr;
 
     va_start(args, fmt);
-    vfprintf(g_ctx.logfp, fmt, args);
+    vfprintf(fp, fmt, args);
     va_end(args);
-    fflush(g_ctx.logfp);
+    fflush(fp);
 }

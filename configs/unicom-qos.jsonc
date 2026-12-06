@@ -1,0 +1,72 @@
+{
+  // Tuned for Henan Unicom AS4837 upload QoS (DPI at ttl=2)
+  "interfaces": ["pppoe-wan"],
+  "ipv4": true,
+  "ipv6": true,
+  "firewall": "auto",        // auto (nft -> iptables) | nft | iptables | none
+  "nfq_num": 512,
+  "fwmark": "0x8000",
+  "ttl": 2,
+  "repeat": 2,
+  "log_level": "info",
+
+  // Keep decoys single-protocol per rule to avoid protocol-flapping anomalies.
+  // TLS "*.speedtest.net" generates fresh random subdomains + ClientHello fields per flow.
+  "decoys": {
+    "tls_speedtest":  { "type": "tls",  "sni": "*.speedtest.net" },
+    "http_speedtest": { "type": "http", "host": "speedtest.net", "path": "/download?size=100000000", "user_agent": "Speedtest/1.0" },
+    "udp_rtp":        { "type": "rtp",  "payload_type": 96, "size": 172 }
+  },
+
+  "rules": [
+    {
+      "name": "bypass_fast",
+      "action": "bypass",
+      "match": { "proto": ["ssh", "iperf3", "rtp"] }
+    },
+    {
+      "name": "bypass_http_wl",
+      "action": "bypass",
+      "match": {
+        "l4": "tcp",
+        "proto": ["http"],
+        "domain": [".speedtest.net", ".speedtest.cn", ".10010.com", ".cloudflare.com", "test.ustc.edu.cn", "www.baidu.com"]
+      }
+    },
+    {
+      "name": "bypass_tls_quic_wl",
+      "action": "bypass",
+      "match": {
+        "proto": ["tls", "quic"],
+        "domain": ["*speedtest*", ".10010.com", ".baidu.com"]
+      }
+    },
+    {
+      "name": "severe_http",
+      "action": "obfuscate",
+      "trigger": "payload",
+      "match": { "l4": "tcp", "proto": ["http"] },
+      "decoy": "http_speedtest"
+    },
+    {
+      "name": "severe_tcp",
+      "action": "obfuscate",
+      "trigger": "payload",
+      "match": { "l4": "tcp", "proto": ["bt", "raw", "sip", "rtmp", "rtsp"] },
+      "decoy": "tls_speedtest"
+    },
+    {
+      "name": "severe_tls_pcdn",
+      "action": "obfuscate",
+      "trigger": "payload",
+      "match": { "l4": "tcp", "proto": ["tls"], "domain": [".bilivideo.com", ".douyinvod.com", ".pcs.baidu.com", "*pcdn*"] },
+      "decoy": "tls_speedtest"
+    },
+    {
+      "name": "severe_udp",
+      "action": "obfuscate",
+      "match": { "l4": "udp", "proto": ["bt_utp", "bt_dht", "wireguard", "sip", "quic", "udp_raw", "dns"] },
+      "decoy": "udp_rtp"
+    }
+  ]
+}

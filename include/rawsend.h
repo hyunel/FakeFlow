@@ -1,7 +1,7 @@
 /*
- * rawsend.h - FakeHTTP: https://github.com/MikeWang000000/FakeHTTP
+ * rawsend.h - FakeFlow (merged & refactored from FakeHTTP & FakeSIP)
  *
- * Copyright (C) 2025  MikeWang000000
+ * Original works Copyright (C) 2025  MikeWang000000
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -17,17 +17,16 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-#ifndef FH_RAWSEND_H
-#define FH_RAWSEND_H
+#ifndef FF_RAWSEND_H
+#define FF_RAWSEND_H
 
-#include <stdint.h>
 #include <linux/if_packet.h>
+#include <stddef.h>
+#include <stdint.h>
 
-int fh_rawsend_setup(void);
+int ff_rawsend_setup(void);
+void ff_rawsend_cleanup(void);
+int ff_rawsend_handle(struct sockaddr_ll *sll, uint8_t *pkt_data,
+                      size_t pkt_len, int *modified);
 
-void fh_rawsend_cleanup(void);
-
-int fh_rawsend_handle(struct sockaddr_ll *sll, uint8_t *pkt_data, int pkt_len,
-                      int *modified);
-
-#endif /* FH_RAWSEND_H */
+#endif /* FF_RAWSEND_H */

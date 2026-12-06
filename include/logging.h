@@ -1,7 +1,7 @@
 /*
- * logging.h - FakeHTTP: https://github.com/MikeWang000000/FakeHTTP
+ * logging.h - FakeFlow (merged & refactored from FakeHTTP & FakeSIP)
  *
- * Copyright (C) 2025  MikeWang000000
+ * Original works Copyright (C) 2025  MikeWang000000
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -17,25 +17,36 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-#ifndef FH_LOGGING_H
-#define FH_LOGGING_H
+#ifndef FF_LOGGING_H
+#define FF_LOGGING_H
 
-#define T(FUNC)    ("    at " #FUNC "()")
-#define E(...)     fh_logger(__func__, __FILE__, __LINE__, 0, __VA_ARGS__)
-#define EE(...)    fh_logger(__func__, __FILE__, __LINE__, 1, __VA_ARGS__)
-#define E_RAW(...) fh_logger_raw(__VA_ARGS__)
-#define E_INFO(...)      \
-    if (!g_ctx.silent) { \
-        E(__VA_ARGS__);  \
-    }
+#include "common.h"
 
-int fh_logger_setup(void);
+int ff_log_setup(void);
+void ff_log_cleanup(void);
+void ff_log_msg(ff_log_level_t level, const char *file, unsigned long line,
+                const char *fmt, ...);
+void ff_log_raw(const char *fmt, ...);
 
-void fh_logger_cleanup(void);
+#define FF_ERR(...)                                                       \
+    do {                                                                  \
+        if (g_ctx.cfg.log_level >= FF_LOG_ERROR)                          \
+            ff_log_msg(FF_LOG_ERROR, __FILE__, __LINE__, __VA_ARGS__);    \
+    } while (0)
+#define FF_WARN(...)                                                      \
+    do {                                                                  \
+        if (g_ctx.cfg.log_level >= FF_LOG_WARN)                           \
+            ff_log_msg(FF_LOG_WARN, __FILE__, __LINE__, __VA_ARGS__);     \
+    } while (0)
+#define FF_INFO(...)                                                      \
+    do {                                                                  \
+        if (g_ctx.cfg.log_level >= FF_LOG_INFO)                           \
+            ff_log_msg(FF_LOG_INFO, __FILE__, __LINE__, __VA_ARGS__);     \
+    } while (0)
+#define FF_DBG(...)                                                       \
+    do {                                                                  \
+        if (g_ctx.cfg.log_level >= FF_LOG_DEBUG)                          \
+            ff_log_msg(FF_LOG_DEBUG, __FILE__, __LINE__, __VA_ARGS__);    \
+    } while (0)
 
-void fh_logger(const char *funcname, const char *filename, unsigned long line,
-               int end, const char *fmt, ...);
-
-void fh_logger_raw(const char *fmt, ...);
-
-#endif /* FH_LOGGING_H */
+#endif /* FF_LOGGING_H */

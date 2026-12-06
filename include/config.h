@@ -1,7 +1,7 @@
 /*
- * ipv6ipt.h - FakeHTTP: https://github.com/MikeWang000000/FakeHTTP
+ * config.h - FakeFlow (merged & refactored from FakeHTTP & FakeSIP)
  *
- * Copyright (C) 2025  MikeWang000000
+ * Original works Copyright (C) 2025  MikeWang000000
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -17,11 +17,15 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-#ifndef FH_IPV6IPT_H
-#define FH_IPV6IPT_H
+#ifndef FF_CONFIG_H
+#define FF_CONFIG_H
 
-int fh_ipt6_setup(void);
+#include "common.h"
 
-void fh_ipt6_cleanup(void);
+void ff_config_init_defaults(ff_config_t *cfg);
+int ff_config_load_file(const char *path, ff_config_t *cfg);
+int ff_config_load_string(const char *text, const char *source_name,
+                          ff_config_t *cfg);
+void ff_config_dump(const ff_config_t *cfg);
 
-#endif /* FH_IPV6IPT_H */
+#endif /* FF_CONFIG_H */

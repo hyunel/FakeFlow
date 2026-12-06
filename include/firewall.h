@@ -1,7 +1,7 @@
 /*
- * ipv4nft.h - FakeHTTP: https://github.com/MikeWang000000/FakeHTTP
+ * firewall.h - FakeFlow (merged & refactored from FakeHTTP & FakeSIP)
  *
- * Copyright (C) 2025  MikeWang000000
+ * Original works Copyright (C) 2025  MikeWang000000
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -17,11 +17,13 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-#ifndef FH_IPV4NFT_H
-#define FH_IPV4NFT_H
+#ifndef FF_FIREWALL_H
+#define FF_FIREWALL_H
 
-int fh_nft4_setup(void);
+#include "common.h"
 
-void fh_nft4_cleanup(void);
+int ff_fw_setup(ff_config_t *cfg);
+void ff_fw_cleanup(const ff_config_t *cfg);
+int ff_fw_tcp_needs_snat(void);
 
-#endif /* FH_IPV4NFT_H */
+#endif /* FF_FIREWALL_H */

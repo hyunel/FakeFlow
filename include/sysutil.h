@@ -1,7 +1,7 @@
 /*
- * ipv4ipt.h - FakeHTTP: https://github.com/MikeWang000000/FakeHTTP
+ * sysutil.h - FakeFlow (merged & refactored from FakeHTTP & FakeSIP)
  *
- * Copyright (C) 2025  MikeWang000000
+ * Original works Copyright (C) 2025  MikeWang000000
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -17,11 +17,11 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-#ifndef FH_IPV4IPT_H
-#define FH_IPV4IPT_H
+#ifndef FF_SYSUTIL_H
+#define FF_SYSUTIL_H
 
-int fh_ipt4_setup(void);
+int ff_sys_exec(char *const argv[], int silent, const char *stdin_data);
+int ff_sys_signal_setup(void);
+int ff_sys_kill_running(int sig);
 
-void fh_ipt4_cleanup(void);
-
-#endif /* FH_IPV4IPT_H */
+#endif /* FF_SYSUTIL_H */
