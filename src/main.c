@@ -57,7 +57,8 @@ static void print_usage(const char *prog)
             "  -v          Enable debug logging\n"
             "  -h          Show this help\n"
             "\n"
-            "FakeFlow v" VERSION " (Unified TCP/UDP DPI-aware Obfuscator, GPLv3)\n",
+            "FakeFlow v" VERSION
+            " (Unified TCP/UDP DPI-aware Obfuscator, GPLv3)\n",
             prog);
 }
 

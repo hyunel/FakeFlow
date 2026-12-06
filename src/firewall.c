@@ -104,7 +104,8 @@ static int append_fmt(char *buf, size_t sz, size_t *off, const char *fmt, ...)
     return 0;
 }
 
-/* Format nftables port set "{ 5201, 6881-6889 }" for kernel-level port filtering */
+/* Format nftables port set "{ 5201, 6881-6889 }" for kernel-level port
+ * filtering */
 static int build_nft_port_set(const ff_config_t *cfg, char *buf, size_t sz)
 {
     size_t i, off = 0;
@@ -141,13 +142,11 @@ static int nft_setup_family(const ff_config_t *cfg, int is_v6, int need_tcp,
                             int need_udp)
 {
     static const char *const priv4[] = {
-        "0.0.0.0/8",     "10.0.0.0/8",     "100.64.0.0/10", "127.0.0.0/8",
-        "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16", "224.0.0.0/3"
-    };
+        "0.0.0.0/8",      "10.0.0.0/8",    "100.64.0.0/10",  "127.0.0.0/8",
+        "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16", "224.0.0.0/3"};
     static const char *const priv6[] = {
-        "::/127", "::ffff:0:0/96", "64:ff9b::/96", "64:ff9b:1::/48",
-        "2002::/16", "fc00::/7", "fe80::/10"
-    };
+        "::/127",    "::ffff:0:0/96", "64:ff9b::/96", "64:ff9b:1::/48",
+        "2002::/16", "fc00::/7",      "fe80::/10"};
 
     char script[8192];
     char port_set[512];
@@ -163,27 +162,29 @@ static int nft_setup_family(const ff_config_t *cfg, int is_v6, int need_tcp,
         has_ports = 1;
     }
 
-    if (append_fmt(script, sizeof(script), &off, "table %s fakeflow {\n", fam) <
-        0) {
+    if (append_fmt(script, sizeof(script), &off, "table %s fakeflow {\n",
+                   fam) < 0) {
         return -1;
     }
 
     /* Prerouting chain (inbound packets, priority mangle - 5) */
     if (append_fmt(script, sizeof(script), &off,
                    "  chain ff_prerouting {\n"
-                   "    type filter hook prerouting priority mangle - 5; policy accept;\n"
+                   "    type filter hook prerouting priority mangle - 5; "
+                   "policy accept;\n"
                    "    %s type time-exceeded drop;\n",
                    is_v6 ? "icmpv6" : "icmp") < 0) {
         return -1;
     }
     for (i = 0; i < priv_cnt; i++) {
-        if (append_fmt(script, sizeof(script), &off, "    %s saddr %s return;\n",
-                       fam, priv[i]) < 0) {
+        if (append_fmt(script, sizeof(script), &off,
+                       "    %s saddr %s return;\n", fam, priv[i]) < 0) {
             return -1;
         }
     }
     if (cfg->all_ifaces) {
-        if (append_fmt(script, sizeof(script), &off, "    jump ff_in;\n") < 0) {
+        if (append_fmt(script, sizeof(script), &off, "    jump ff_in;\n") <
+            0) {
             return -1;
         }
     } else {
@@ -199,12 +200,14 @@ static int nft_setup_family(const ff_config_t *cfg, int is_v6, int need_tcp,
         return -1;
     }
 
-    /* Postrouting TCP: use pre-SNAT (mangle - 5) if rules match LAN/private IPs */
+    /* Postrouting TCP: use pre-SNAT (mangle - 5) if rules match LAN/private
+     * IPs */
     if (need_tcp) {
         const char *tcp_prio = g_tcp_pre_snat ? "mangle - 5" : "srcnat + 5";
         if (append_fmt(script, sizeof(script), &off,
                        "  chain ff_post_tcp {\n"
-                       "    type filter hook postrouting priority %s; policy accept;\n",
+                       "    type filter hook postrouting priority %s; policy "
+                       "accept;\n",
                        tcp_prio) < 0) {
             return -1;
         }
@@ -233,12 +236,13 @@ static int nft_setup_family(const ff_config_t *cfg, int is_v6, int need_tcp,
         }
     }
 
-    /* Postrouting UDP chain: priority mangle - 5 (pre-SNAT so SOCK_RAW decoy gets SNATed) */
+    /* Postrouting UDP chain: priority mangle - 5 (pre-SNAT so SOCK_RAW decoy
+     * gets SNATed) */
     if (need_udp) {
         if (append_fmt(script, sizeof(script), &off,
                        "  chain ff_post_udp {\n"
-                       "    type filter hook postrouting priority mangle - 5; policy accept;\n") <
-            0) {
+                       "    type filter hook postrouting priority mangle - 5; "
+                       "policy accept;\n") < 0) {
             return -1;
         }
         for (i = 0; i < priv_cnt; i++) {
@@ -273,12 +277,14 @@ static int nft_setup_family(const ff_config_t *cfg, int is_v6, int need_tcp,
                    cfg->fwmask, cfg->fwmark) < 0) {
         return -1;
     }
-    if (need_tcp && append_fmt(script, sizeof(script), &off,
-                               "    meta l4proto tcp jump ff_rules_tcp;\n") < 0) {
+    if (need_tcp &&
+        append_fmt(script, sizeof(script), &off,
+                   "    meta l4proto tcp jump ff_rules_tcp;\n") < 0) {
         return -1;
     }
-    if (need_udp && append_fmt(script, sizeof(script), &off,
-                               "    meta l4proto udp jump ff_rules_udp;\n") < 0) {
+    if (need_udp &&
+        append_fmt(script, sizeof(script), &off,
+                   "    meta l4proto udp jump ff_rules_udp;\n") < 0) {
         return -1;
     }
     if (append_fmt(script, sizeof(script), &off, "  }\n") < 0) {
@@ -289,7 +295,8 @@ static int nft_setup_family(const ff_config_t *cfg, int is_v6, int need_tcp,
     if (need_tcp) {
         if (append_fmt(script, sizeof(script), &off,
                        "  chain ff_rules_tcp {\n"
-                       "    meta mark and %" PRIu32 " == %" PRIu32 " return;\n",
+                       "    meta mark and %" PRIu32 " == %" PRIu32
+                       " return;\n",
                        cfg->fwmask, cfg->fwmark) < 0) {
             return -1;
         }
@@ -300,13 +307,14 @@ static int nft_setup_family(const ff_config_t *cfg, int is_v6, int need_tcp,
                 return -1;
             }
         }
-        if (append_fmt(script, sizeof(script), &off,
-                       "    tcp flags & (syn | fin | rst) == syn queue num %" PRIu32
-                       " bypass;\n"
-                       "    meta l4proto tcp ct packets 2-%d queue num %" PRIu32
-                       " bypass;\n"
-                       "  }\n",
-                       cfg->nfq_num, cfg->inspect_packets, cfg->nfq_num) < 0) {
+        if (append_fmt(
+                script, sizeof(script), &off,
+                "    tcp flags & (syn | fin | rst) == syn queue num %" PRIu32
+                " bypass;\n"
+                "    meta l4proto tcp ct packets 2-%d queue num %" PRIu32
+                " bypass;\n"
+                "  }\n",
+                cfg->nfq_num, cfg->inspect_packets, cfg->nfq_num) < 0) {
             return -1;
         }
     }
@@ -315,7 +323,8 @@ static int nft_setup_family(const ff_config_t *cfg, int is_v6, int need_tcp,
     if (need_udp) {
         if (append_fmt(script, sizeof(script), &off,
                        "  chain ff_rules_udp {\n"
-                       "    meta mark and %" PRIu32 " == %" PRIu32 " return;\n",
+                       "    meta mark and %" PRIu32 " == %" PRIu32
+                       " return;\n",
                        cfg->fwmask, cfg->fwmark) < 0) {
             return -1;
         }
@@ -326,11 +335,12 @@ static int nft_setup_family(const ff_config_t *cfg, int is_v6, int need_tcp,
                 return -1;
             }
         }
-        if (append_fmt(script, sizeof(script), &off,
-                       "    meta l4proto udp ct packets 1-%d queue num %" PRIu32
-                       " bypass;\n"
-                       "  }\n",
-                       cfg->inspect_packets, cfg->nfq_num) < 0) {
+        if (append_fmt(
+                script, sizeof(script), &off,
+                "    meta l4proto udp ct packets 1-%d queue num %" PRIu32
+                " bypass;\n"
+                "  }\n",
+                cfg->inspect_packets, cfg->nfq_num) < 0) {
             return -1;
         }
     }
@@ -339,9 +349,8 @@ static int nft_setup_family(const ff_config_t *cfg, int is_v6, int need_tcp,
         return -1;
     }
 
-    char *const del_cmd[] = {
-        "nft", "delete", "table", (char *) fam, "fakeflow", NULL
-    };
+    char *const del_cmd[] = {"nft",        "delete",   "table",
+                             (char *) fam, "fakeflow", NULL};
     ff_sys_exec(del_cmd, 1, NULL);
 
     char *const add_cmd[] = {"nft", "-f", "-", NULL};
@@ -350,9 +359,8 @@ static int nft_setup_family(const ff_config_t *cfg, int is_v6, int need_tcp,
 
 static void nft_cleanup_family(int is_v6)
 {
-    char *const cmd[] = {
-        "nft", "delete", "table", is_v6 ? "ip6" : "ip", "fakeflow", NULL
-    };
+    char *const cmd[] = {"nft",      "delete", "table", is_v6 ? "ip6" : "ip",
+                         "fakeflow", NULL};
     ff_sys_exec(cmd, 1, NULL);
 }
 
@@ -420,13 +428,11 @@ static int ipt_setup_family(const ff_config_t *cfg, int is_v6, int need_tcp,
                             int need_udp)
 {
     static const char *const priv4[] = {
-        "0.0.0.0/8",     "10.0.0.0/8",     "100.64.0.0/10", "127.0.0.0/8",
-        "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16", "224.0.0.0/3"
-    };
+        "0.0.0.0/8",      "10.0.0.0/8",    "100.64.0.0/10",  "127.0.0.0/8",
+        "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16", "224.0.0.0/3"};
     static const char *const priv6[] = {
-        "::/127", "::ffff:0:0/96", "64:ff9b::/96", "64:ff9b:1::/48",
-        "2002::/16", "fc00::/7", "fe80::/10"
-    };
+        "::/127",    "::ffff:0:0/96", "64:ff9b::/96", "64:ff9b:1::/48",
+        "2002::/16", "fc00::/7",      "fe80::/10"};
 
     const char *bin = is_v6 ? "ip6tables" : "iptables";
     const char *const *priv = is_v6 ? priv6 : priv4;
@@ -462,57 +468,89 @@ static int ipt_setup_family(const ff_config_t *cfg, int is_v6, int need_tcp,
     }
 
     if (!is_v6) {
-        char *const a[] = {"-A", "FAKEFLOW_S", "-p", "icmp", "--icmp-type",
-                           "11", "-j", "DROP", NULL};
+        char *const a[] = {"-A", "FAKEFLOW_S", "-p",   "icmp", "--icmp-type",
+                           "11", "-j",         "DROP", NULL};
         ipt_run(bin, a, 1);
     } else {
-        char *const a[] = {"-A", "FAKEFLOW_S", "-p", "ipv6-icmp",
-                           "--icmpv6-type", "3", "-j", "DROP", NULL};
+        char *const a[] = {"-A",        "FAKEFLOW_S",    "-p",
+                           "ipv6-icmp", "--icmpv6-type", "3",
+                           "-j",        "DROP",          NULL};
         ipt_run(bin, a, 1);
     }
 
     for (i = 0; i < priv_cnt; i++) {
-        char *const s[] = {"-A", "FAKEFLOW_S", "-s", (char *) priv[i], "-j",
-                           "RETURN", NULL};
-        char *const d[] = {"-A", "FAKEFLOW_D", "-d", (char *) priv[i], "-j",
-                           "RETURN", NULL};
+        char *const s[] = {"-A", "FAKEFLOW_S", "-s", (char *) priv[i],
+                           "-j", "RETURN",     NULL};
+        char *const d[] = {"-A", "FAKEFLOW_D", "-d", (char *) priv[i],
+                           "-j", "RETURN",     NULL};
         if (ipt_run(bin, s, 0) < 0 || ipt_run(bin, d, 0) < 0) {
             goto fail;
         }
     }
 
-    char *const mk[] = {"-A", "FAKEFLOW_R", "-m", "mark", "--mark", xmark, "-j",
-                        "RETURN", NULL};
+    char *const mk[] = {"-A",  "FAKEFLOW_R", "-m",     "mark", "--mark",
+                        xmark, "-j",         "RETURN", NULL};
     if (ipt_run(bin, mk, 0) < 0) {
         goto fail;
     }
 
     if (need_tcp) {
         if (has_ports) {
-            char *const syn[] = {"-A", "FAKEFLOW_R", "-p", "tcp", "-m",
-                                 "multiport", "--ports", mp_ports,
-                                 "--tcp-flags", "SYN,FIN,RST", "SYN", "-j",
-                                 "NFQUEUE", "--queue-bypass", "--queue-num",
-                                 nfq, NULL};
-            char *const cb[] = {"-A", "FAKEFLOW_R", "-p", "tcp", "-m",
-                                "multiport", "--ports", mp_ports, "-m",
-                                "connbytes", "--connbytes", tcp_cb,
-                                "--connbytes-dir", "both", "--connbytes-mode",
-                                "packets", "-j", "NFQUEUE", "--queue-bypass",
-                                "--queue-num", nfq, NULL};
+            char *const syn[] = {
+                "-A",          "FAKEFLOW_R",     "-p",          "tcp",
+                "-m",          "multiport",      "--ports",     mp_ports,
+                "--tcp-flags", "SYN,FIN,RST",    "SYN",         "-j",
+                "NFQUEUE",     "--queue-bypass", "--queue-num", nfq,
+                NULL};
+            char *const cb[] = {"-A",
+                                "FAKEFLOW_R",
+                                "-p",
+                                "tcp",
+                                "-m",
+                                "multiport",
+                                "--ports",
+                                mp_ports,
+                                "-m",
+                                "connbytes",
+                                "--connbytes",
+                                tcp_cb,
+                                "--connbytes-dir",
+                                "both",
+                                "--connbytes-mode",
+                                "packets",
+                                "-j",
+                                "NFQUEUE",
+                                "--queue-bypass",
+                                "--queue-num",
+                                nfq,
+                                NULL};
             if (ipt_run(bin, syn, 0) < 0) {
                 goto fail;
             }
             ipt_run(bin, cb, 1);
         } else {
-            char *const syn[] = {"-A", "FAKEFLOW_R", "-p", "tcp", "--tcp-flags",
-                                 "SYN,FIN,RST", "SYN", "-j", "NFQUEUE",
-                                 "--queue-bypass", "--queue-num", nfq, NULL};
-            char *const cb[] = {"-A", "FAKEFLOW_R", "-p", "tcp", "-m",
-                                "connbytes", "--connbytes", tcp_cb,
-                                "--connbytes-dir", "both", "--connbytes-mode",
-                                "packets", "-j", "NFQUEUE", "--queue-bypass",
-                                "--queue-num", nfq, NULL};
+            char *const syn[] = {
+                "-A",          "FAKEFLOW_R", "-p", "tcp",     "--tcp-flags",
+                "SYN,FIN,RST", "SYN",        "-j", "NFQUEUE", "--queue-bypass",
+                "--queue-num", nfq,          NULL};
+            char *const cb[] = {"-A",
+                                "FAKEFLOW_R",
+                                "-p",
+                                "tcp",
+                                "-m",
+                                "connbytes",
+                                "--connbytes",
+                                tcp_cb,
+                                "--connbytes-dir",
+                                "both",
+                                "--connbytes-mode",
+                                "packets",
+                                "-j",
+                                "NFQUEUE",
+                                "--queue-bypass",
+                                "--queue-num",
+                                nfq,
+                                NULL};
             if (ipt_run(bin, syn, 0) < 0) {
                 goto fail;
             }
@@ -522,21 +560,50 @@ static int ipt_setup_family(const ff_config_t *cfg, int is_v6, int need_tcp,
 
     if (need_udp) {
         if (has_ports) {
-            char *const ucb[] = {"-A", "FAKEFLOW_R", "-p", "udp", "-m",
-                                 "multiport", "--ports", mp_ports, "-m",
-                                 "connbytes", "--connbytes", udp_cb,
-                                 "--connbytes-dir", "both", "--connbytes-mode",
-                                 "packets", "-j", "NFQUEUE", "--queue-bypass",
-                                 "--queue-num", nfq, NULL};
+            char *const ucb[] = {"-A",
+                                 "FAKEFLOW_R",
+                                 "-p",
+                                 "udp",
+                                 "-m",
+                                 "multiport",
+                                 "--ports",
+                                 mp_ports,
+                                 "-m",
+                                 "connbytes",
+                                 "--connbytes",
+                                 udp_cb,
+                                 "--connbytes-dir",
+                                 "both",
+                                 "--connbytes-mode",
+                                 "packets",
+                                 "-j",
+                                 "NFQUEUE",
+                                 "--queue-bypass",
+                                 "--queue-num",
+                                 nfq,
+                                 NULL};
             if (ipt_run(bin, ucb, 0) < 0) {
                 goto fail;
             }
         } else {
-            char *const ucb[] = {"-A", "FAKEFLOW_R", "-p", "udp", "-m",
-                                 "connbytes", "--connbytes", udp_cb,
-                                 "--connbytes-dir", "both", "--connbytes-mode",
-                                 "packets", "-j", "NFQUEUE", "--queue-bypass",
-                                 "--queue-num", nfq, NULL};
+            char *const ucb[] = {"-A",
+                                 "FAKEFLOW_R",
+                                 "-p",
+                                 "udp",
+                                 "-m",
+                                 "connbytes",
+                                 "--connbytes",
+                                 udp_cb,
+                                 "--connbytes-dir",
+                                 "both",
+                                 "--connbytes-mode",
+                                 "packets",
+                                 "-j",
+                                 "NFQUEUE",
+                                 "--queue-bypass",
+                                 "--queue-num",
+                                 nfq,
+                                 NULL};
             if (ipt_run(bin, ucb, 0) < 0) {
                 goto fail;
             }
@@ -551,12 +618,12 @@ static int ipt_setup_family(const ff_config_t *cfg, int is_v6, int need_tcp,
         }
     } else {
         for (i = 0; i < cfg->iface_cnt; i++) {
-            char *const s[] = {"-A", "FAKEFLOW_S", "-i",
-                               (char *) cfg->ifaces[i], "-j", "FAKEFLOW_R",
-                               NULL};
-            char *const d[] = {"-A", "FAKEFLOW_D", "-o",
-                               (char *) cfg->ifaces[i], "-j", "FAKEFLOW_R",
-                               NULL};
+            char *const s[] = {
+                "-A", "FAKEFLOW_S", "-i", (char *) cfg->ifaces[i],
+                "-j", "FAKEFLOW_R", NULL};
+            char *const d[] = {
+                "-A", "FAKEFLOW_D", "-o", (char *) cfg->ifaces[i],
+                "-j", "FAKEFLOW_R", NULL};
             if (ipt_run(bin, s, 0) < 0 || ipt_run(bin, d, 0) < 0) {
                 goto fail;
             }
@@ -608,12 +675,15 @@ int ff_fw_setup(ff_config_t *cfg)
         }
     } else if (cfg->fw_mode == FF_FW_IPTABLES) {
         g_using_iptables = 1;
-        if ((cfg->use_ipv4 && ipt_setup_family(cfg, 0, need_tcp, need_udp) < 0) ||
-            (cfg->use_ipv6 && ipt_setup_family(cfg, 1, need_tcp, need_udp) < 0)) {
+        if ((cfg->use_ipv4 &&
+             ipt_setup_family(cfg, 0, need_tcp, need_udp) < 0) ||
+            (cfg->use_ipv6 &&
+             ipt_setup_family(cfg, 1, need_tcp, need_udp) < 0)) {
             return -1;
         }
     } else {
-        /* Auto: prefer nftables, fall back to iptables if nft_queue is missing */
+        /* Auto: prefer nftables, fall back to iptables if nft_queue is missing
+         */
         g_using_iptables = 0;
         if (!nft_available() || try_nft_setup(cfg, need_tcp, need_udp) < 0) {
             FF_WARN("nftables NFQUEUE unavailable, falling back to iptables");

@@ -22,6 +22,7 @@
 
 #include <ctype.h>
 #include <string.h>
+#include <strings.h>
 
 static uint16_t rd_be16(const uint8_t *p)
 {
@@ -35,7 +36,7 @@ static uint32_t rd_be32(const uint8_t *p)
 }
 
 int ff_proto_extract_http_host(const uint8_t *data, size_t len, char *host_out,
-                         size_t host_sz)
+                               size_t host_sz)
 {
     size_t i = 0;
     if (!data || len < 12 || !host_out || host_sz < 2) {
@@ -57,7 +58,8 @@ int ff_proto_extract_http_host(const uint8_t *data, size_t len, char *host_out,
                    k + 1 < host_sz) {
                 host_out[k++] = (char) data[j++];
             }
-            while (k > 0 && (host_out[k - 1] == ' ' || host_out[k - 1] == '\t')) {
+            while (k > 0 &&
+                   (host_out[k - 1] == ' ' || host_out[k - 1] == '\t')) {
                 k--;
             }
             host_out[k] = '\0';
@@ -74,7 +76,7 @@ int ff_proto_extract_http_host(const uint8_t *data, size_t len, char *host_out,
 }
 
 int ff_proto_extract_tls_sni(const uint8_t *data, size_t len, char *sni_out,
-                       size_t sni_sz)
+                             size_t sni_sz)
 {
     size_t pos;
 
@@ -83,11 +85,13 @@ int ff_proto_extract_tls_sni(const uint8_t *data, size_t len, char *sni_out,
     }
     sni_out[0] = '\0';
 
-    if (data[0] != 0x16 || data[1] != 0x03 || data[2] > 0x04 || data[5] != 0x01) {
+    if (data[0] != 0x16 || data[1] != 0x03 || data[2] > 0x04 ||
+        data[5] != 0x01) {
         return 0;
     }
 
-    pos = 5 + 4 + 2 + 32; /* record(5) + hs_hdr(4) + legacy_ver(2) + random(32) */
+    pos = 5 + 4 + 2 +
+          32; /* record(5) + hs_hdr(4) + legacy_ver(2) + random(32) */
     if (pos >= len) {
         return 0;
     }
@@ -148,10 +152,9 @@ int ff_proto_extract_tls_sni(const uint8_t *data, size_t len, char *sni_out,
 
 static int is_http_prefix(const uint8_t *p, size_t len)
 {
-    static const char *const meths[] = {
-        "GET ", "POST ", "PUT ", "HEAD ", "DELETE ", "OPTIONS ", "PATCH ",
-        "CONNECT ", "HTTP/1."
-    };
+    static const char *const meths[] = {"GET ",   "POST ",    "PUT ",
+                                        "HEAD ",  "DELETE ",  "OPTIONS ",
+                                        "PATCH ", "CONNECT ", "HTTP/1."};
     size_t i;
     if (p[0] < 'A' || p[0] > 'Z') {
         return 0;
@@ -167,10 +170,9 @@ static int is_http_prefix(const uint8_t *p, size_t len)
 
 static int is_sip_prefix(const uint8_t *p, size_t len)
 {
-    static const char *const meths[] = {
-        "INVITE ", "REGISTER ", "OPTIONS ", "MESSAGE ",
-        "ACK ",    "BYE ",      "CANCEL ",  "SIP/2.0 "
-    };
+    static const char *const meths[] = {"INVITE ",  "REGISTER ", "OPTIONS ",
+                                        "MESSAGE ", "ACK ",      "BYE ",
+                                        "CANCEL ",  "SIP/2.0 "};
     size_t i;
     if (p[0] < 'A' || p[0] > 'Z') {
         return 0;
@@ -189,9 +191,8 @@ static int is_sip_prefix(const uint8_t *p, size_t len)
 
 static int is_rtsp_prefix(const uint8_t *p, size_t len)
 {
-    static const char *const meths[] = {
-        "DESCRIBE ", "SETUP ", "PLAY ", "ANNOUNCE ", "RTSP/1.0 "
-    };
+    static const char *const meths[] = {"DESCRIBE ", "SETUP ", "PLAY ",
+                                        "ANNOUNCE ", "RTSP/1.0 "};
     size_t i;
     if (p[0] < 'A' || p[0] > 'Z') {
         return 0;
@@ -224,7 +225,8 @@ static void detect_tcp(const uint8_t *p, size_t len, ff_l7_info_t *out)
     if (len >= 6 && p[0] == 0x16 && p[1] == 0x03 && p[2] <= 0x04 &&
         p[5] == 0x01) {
         out->proto = FF_PROTO_TLS;
-        (void) ff_proto_extract_tls_sni(p, len, out->domain, sizeof(out->domain));
+        (void) ff_proto_extract_tls_sni(p, len, out->domain,
+                                        sizeof(out->domain));
         return;
     }
 
@@ -256,7 +258,8 @@ static void detect_tcp(const uint8_t *p, size_t len, ff_l7_info_t *out)
 
     if (is_http_prefix(p, len)) {
         out->proto = FF_PROTO_HTTP;
-        (void) ff_proto_extract_http_host(p, len, out->domain, sizeof(out->domain));
+        (void) ff_proto_extract_http_host(p, len, out->domain,
+                                          sizeof(out->domain));
         return;
     }
 
@@ -394,24 +397,42 @@ uint32_t ff_proto_from_name(const char *name)
 const char *ff_proto_to_name(uint32_t proto_bit)
 {
     switch (proto_bit) {
-        case FF_PROTO_RAW:       return "raw";
-        case FF_PROTO_HTTP:      return "http";
-        case FF_PROTO_TLS:       return "tls";
-        case FF_PROTO_BT:        return "bt";
-        case FF_PROTO_SSH:       return "ssh";
-        case FF_PROTO_SIP:       return "sip";
-        case FF_PROTO_RTMP:      return "rtmp";
-        case FF_PROTO_RTSP:      return "rtsp";
-        case FF_PROTO_IPERF3:    return "iperf3";
-        case FF_PROTO_UDP_RAW:   return "udp_raw";
-        case FF_PROTO_BT_UTP:    return "bt_utp";
-        case FF_PROTO_BT_DHT:    return "bt_dht";
-        case FF_PROTO_WIREGUARD: return "wireguard";
-        case FF_PROTO_RTP:       return "rtp";
-        case FF_PROTO_STUN:      return "stun";
-        case FF_PROTO_QUIC:      return "quic";
-        case FF_PROTO_DNS:       return "dns";
-        default:                 return "unknown";
+        case FF_PROTO_RAW:
+            return "raw";
+        case FF_PROTO_HTTP:
+            return "http";
+        case FF_PROTO_TLS:
+            return "tls";
+        case FF_PROTO_BT:
+            return "bt";
+        case FF_PROTO_SSH:
+            return "ssh";
+        case FF_PROTO_SIP:
+            return "sip";
+        case FF_PROTO_RTMP:
+            return "rtmp";
+        case FF_PROTO_RTSP:
+            return "rtsp";
+        case FF_PROTO_IPERF3:
+            return "iperf3";
+        case FF_PROTO_UDP_RAW:
+            return "udp_raw";
+        case FF_PROTO_BT_UTP:
+            return "bt_utp";
+        case FF_PROTO_BT_DHT:
+            return "bt_dht";
+        case FF_PROTO_WIREGUARD:
+            return "wireguard";
+        case FF_PROTO_RTP:
+            return "rtp";
+        case FF_PROTO_STUN:
+            return "stun";
+        case FF_PROTO_QUIC:
+            return "quic";
+        case FF_PROTO_DNS:
+            return "dns";
+        default:
+            return "unknown";
     }
 }
 

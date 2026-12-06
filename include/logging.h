@@ -28,25 +28,25 @@ void ff_log_msg(ff_log_level_t level, const char *file, unsigned long line,
                 const char *fmt, ...);
 void ff_log_raw(const char *fmt, ...);
 
-#define FF_ERR(...)                                                       \
-    do {                                                                  \
-        if (g_ctx.cfg.log_level >= FF_LOG_ERROR)                          \
-            ff_log_msg(FF_LOG_ERROR, __FILE__, __LINE__, __VA_ARGS__);    \
+#define FF_ERR(...)                                                    \
+    do {                                                               \
+        if (g_ctx.cfg.log_level >= FF_LOG_ERROR)                       \
+            ff_log_msg(FF_LOG_ERROR, __FILE__, __LINE__, __VA_ARGS__); \
     } while (0)
-#define FF_WARN(...)                                                      \
-    do {                                                                  \
-        if (g_ctx.cfg.log_level >= FF_LOG_WARN)                           \
-            ff_log_msg(FF_LOG_WARN, __FILE__, __LINE__, __VA_ARGS__);     \
+#define FF_WARN(...)                                                  \
+    do {                                                              \
+        if (g_ctx.cfg.log_level >= FF_LOG_WARN)                       \
+            ff_log_msg(FF_LOG_WARN, __FILE__, __LINE__, __VA_ARGS__); \
     } while (0)
-#define FF_INFO(...)                                                      \
-    do {                                                                  \
-        if (g_ctx.cfg.log_level >= FF_LOG_INFO)                           \
-            ff_log_msg(FF_LOG_INFO, __FILE__, __LINE__, __VA_ARGS__);     \
+#define FF_INFO(...)                                                  \
+    do {                                                              \
+        if (g_ctx.cfg.log_level >= FF_LOG_INFO)                       \
+            ff_log_msg(FF_LOG_INFO, __FILE__, __LINE__, __VA_ARGS__); \
     } while (0)
-#define FF_DBG(...)                                                       \
-    do {                                                                  \
-        if (g_ctx.cfg.log_level >= FF_LOG_DEBUG)                          \
-            ff_log_msg(FF_LOG_DEBUG, __FILE__, __LINE__, __VA_ARGS__);    \
+#define FF_DBG(...)                                                    \
+    do {                                                               \
+        if (g_ctx.cfg.log_level >= FF_LOG_DEBUG)                       \
+            ff_log_msg(FF_LOG_DEBUG, __FILE__, __LINE__, __VA_ARGS__); \
     } while (0)
 
 #endif /* FF_LOGGING_H */

@@ -88,24 +88,24 @@ typedef enum {
 } ff_decoy_type_t;
 
 enum {
-    FF_PROTO_NONE      = 0U,
-    FF_PROTO_RAW       = (1U << 0),
-    FF_PROTO_HTTP      = (1U << 1),
-    FF_PROTO_TLS       = (1U << 2),
-    FF_PROTO_BT        = (1U << 3),
-    FF_PROTO_SSH       = (1U << 4),
-    FF_PROTO_SIP       = (1U << 5),
-    FF_PROTO_RTMP      = (1U << 6),
-    FF_PROTO_RTSP      = (1U << 7),
-    FF_PROTO_IPERF3    = (1U << 8),
-    FF_PROTO_UDP_RAW   = (1U << 9),
-    FF_PROTO_BT_UTP    = (1U << 10),
-    FF_PROTO_BT_DHT    = (1U << 11),
+    FF_PROTO_NONE = 0U,
+    FF_PROTO_RAW = (1U << 0),
+    FF_PROTO_HTTP = (1U << 1),
+    FF_PROTO_TLS = (1U << 2),
+    FF_PROTO_BT = (1U << 3),
+    FF_PROTO_SSH = (1U << 4),
+    FF_PROTO_SIP = (1U << 5),
+    FF_PROTO_RTMP = (1U << 6),
+    FF_PROTO_RTSP = (1U << 7),
+    FF_PROTO_IPERF3 = (1U << 8),
+    FF_PROTO_UDP_RAW = (1U << 9),
+    FF_PROTO_BT_UTP = (1U << 10),
+    FF_PROTO_BT_DHT = (1U << 11),
     FF_PROTO_WIREGUARD = (1U << 12),
-    FF_PROTO_RTP       = (1U << 13),
-    FF_PROTO_STUN      = (1U << 14),
-    FF_PROTO_QUIC      = (1U << 15),
-    FF_PROTO_DNS       = (1U << 16)
+    FF_PROTO_RTP = (1U << 13),
+    FF_PROTO_STUN = (1U << 14),
+    FF_PROTO_QUIC = (1U << 15),
+    FF_PROTO_DNS = (1U << 16)
 };
 
 #define FF_PROTO_ANY 0xFFFFFFFFU

@@ -26,6 +26,7 @@
 #include <netdb.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -134,7 +135,7 @@ int ff_net_parse_cidr(const char *str, ff_cidr_t *out)
 }
 
 int ff_net_parse_host(const char *str, ff_cidr_t *arr, size_t *cnt,
-                          size_t max_cnt)
+                      size_t max_cnt)
 {
     ff_cidr_t single;
     if (ff_net_parse_cidr(str, &single) == 0) {
@@ -316,7 +317,8 @@ int ff_net_cidr_match(const ff_ip_t *ip, const ff_cidr_t *cidr)
     return 0;
 }
 
-int ff_net_cidr_list_match(const ff_ip_t *ip, const ff_cidr_t *list, size_t cnt)
+int ff_net_cidr_list_match(const ff_ip_t *ip, const ff_cidr_t *list,
+                           size_t cnt)
 {
     int has_positive = 0;
     int matched_positive = 0;
@@ -343,7 +345,8 @@ int ff_net_cidr_list_match(const ff_ip_t *ip, const ff_cidr_t *list, size_t cnt)
     return has_positive ? matched_positive : 1;
 }
 
-int ff_net_port_list_match(uint16_t port, const ff_port_range_t *list, size_t cnt)
+int ff_net_port_list_match(uint16_t port, const ff_port_range_t *list,
+                           size_t cnt)
 {
     int has_positive = 0;
     int matched_positive = 0;
@@ -447,7 +450,7 @@ int ff_net_domain_match(const char *host, const char *pattern)
 }
 
 int ff_net_domain_list_match(const char *host,
-                         const char patterns[][FF_HOST_MAX], size_t cnt)
+                             const char patterns[][FF_HOST_MAX], size_t cnt)
 {
     int has_positive = 0;
     int matched_positive = 0;

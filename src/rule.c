@@ -51,9 +51,10 @@ int ff_rule_pick_decoy(const ff_rule_t *rule, const ff_match_ctx_t *ctx)
     if (rule->decoy_cnt == 1 || !ctx) {
         return rule->decoy_indices[0];
     }
-    /* Sticky per-endpoint selection: same peer IP + service port always gets same decoy */
-    const ff_ip_t *peer_ip =
-        (ctx->direction == FF_DIR_INBOUND) ? &ctx->src_ip : &ctx->dst_ip;
+    /* Sticky per-endpoint selection: same peer IP + service port always gets
+     * same decoy */
+    const ff_ip_t *peer_ip = (ctx->direction == FF_DIR_INBOUND) ? &ctx->src_ip
+                                                                : &ctx->dst_ip;
     uint32_t h = sticky_hash(peer_ip, ctx->dst_port);
     return rule->decoy_indices[h % rule->decoy_cnt];
 }
@@ -85,17 +86,19 @@ static int match_l3_l4(const ff_rule_t *r, const ff_match_ctx_t *ctx)
         !ff_net_cidr_list_match(&ctx->dst_ip, r->any_ips, r->any_ip_cnt)) {
         return 0;
     }
-    if (r->src_port_cnt &&
-        !ff_net_port_list_match(ctx->src_port, r->src_ports, r->src_port_cnt)) {
+    if (r->src_port_cnt && !ff_net_port_list_match(ctx->src_port, r->src_ports,
+                                                   r->src_port_cnt)) {
         return 0;
     }
-    if (r->dst_port_cnt &&
-        !ff_net_port_list_match(ctx->dst_port, r->dst_ports, r->dst_port_cnt)) {
+    if (r->dst_port_cnt && !ff_net_port_list_match(ctx->dst_port, r->dst_ports,
+                                                   r->dst_port_cnt)) {
         return 0;
     }
     if (r->any_port_cnt &&
-        !ff_net_port_list_match(ctx->src_port, r->any_ports, r->any_port_cnt) &&
-        !ff_net_port_list_match(ctx->dst_port, r->any_ports, r->any_port_cnt)) {
+        !ff_net_port_list_match(ctx->src_port, r->any_ports,
+                                r->any_port_cnt) &&
+        !ff_net_port_list_match(ctx->dst_port, r->any_ports,
+                                r->any_port_cnt)) {
         return 0;
     }
     return 1;
@@ -132,7 +135,8 @@ void ff_rule_eval(const ff_config_t *cfg, const ff_match_ctx_t *ctx,
                     }
                     continue;
                 }
-                /* Defer only if an earlier L7 rule could yield a conflicting action */
+                /* Defer only if an earlier L7 rule could yield a conflicting
+                 * action */
                 if ((r->action == FF_ACTION_OBFUSCATE && deferred_bypass) ||
                     (r->action == FF_ACTION_BYPASS && deferred_obfuscate)) {
                     return;
@@ -151,7 +155,7 @@ void ff_rule_eval(const ff_config_t *cfg, const ff_match_ctx_t *ctx,
                 if (!ctx->has_l7 ||
                     !ff_net_domain_list_match(
                         ctx->l7.domain,
-                        (const char (*)[FF_HOST_MAX]) r->domains,
+                        (const char(*)[FF_HOST_MAX]) r->domains,
                         r->domain_cnt)) {
                     continue;
                 }

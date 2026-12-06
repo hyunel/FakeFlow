@@ -115,7 +115,8 @@ static int nfq_cb(struct nfq_q_handle *qh, struct nfgenmsg *nfmsg,
         return nfq_set_verdict(qh, pkt_id, NF_ACCEPT, 0, NULL);
     }
 
-    /* Only write back modified packets when not truncated (e.g. SYN TFO strip) */
+    /* Only write back modified packets when not truncated (e.g. SYN TFO strip)
+     */
     if (modified && verdict != NF_DROP && pkt_len < NFQ_COPY_LEN) {
         return nfq_set_verdict(qh, pkt_id, (uint32_t) verdict,
                                (uint32_t) pkt_len, pkt_data);

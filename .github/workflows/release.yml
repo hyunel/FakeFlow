@@ -1,50 +1,137 @@
 name: Release
-run-name: Release ${{ github.event.inputs.version }}
+run-name: Release ${{ github.event_name == 'push' && github.ref_name || github.event.inputs.version }}
 
 on:
+  push:
+    tags:
+      - 'v*'
   workflow_dispatch:
     inputs:
       version:
-        description: Version Number
+        description: Version Number (e.g. 2.0.0 or v2.0.0)
         type: string
         required: true
 
 jobs:
+  Resolve:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - name: Resolve version and tag
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "push" ]; then
+            RAW="${{ github.ref_name }}"
+          else
+            RAW="${{ github.event.inputs.version }}"
+          fi
+          VER="${RAW#v}"
+          TAG="v${VER}"
+          PRERELEASE="false"
+          case "$VER" in
+            *-*) PRERELEASE="true" ;;
+          esac
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${PRERELEASE}" >> "$GITHUB_OUTPUT"
+
   Build:
+    needs: Resolve
     uses: ./.github/workflows/ci.yml
     with:
-      version: ${{ github.event.inputs.version }}
+      version: ${{ needs.Resolve.outputs.version }}
 
   Release:
     permissions:
       contents: write
     runs-on: ubuntu-latest
-    needs: Build
+    needs: [Resolve, Build]
     steps:
       - name: Checkout
         uses: actions/checkout@v4
         with:
           fetch-depth: 1
-      - name: Download Artifact
+      - name: Download Artifacts
         uses: actions/download-artifact@v4
         with:
           path: ${{ github.workspace }}/artifacts
-      - name: Reorganize files
+      - name: Package release archives
         run: |
-          mkdir release
+          mkdir -p release
           cd artifacts
-          chmod a+x */fakehttp*
-          for triplet in *; do
-            tar czvf "../release/$triplet.tar.gz" "$triplet"
+          chmod a+x */fakeflow
+          for dir in fakeflow-linux-*; do
+            cp ../LICENSE ../README.md "$dir/"
+            cp -r ../configs "$dir/"
+            tar czvf "../release/${dir}.tar.gz" "$dir"
           done
-      - name: Make a tag
+          cd ../release
+          sha256sum *.tar.gz > SHA256SUMS.txt
+      - name: Create and push tag (workflow_dispatch only)
+        if: github.event_name == 'workflow_dispatch'
         run: |
           git config user.name 'GitHub Actions'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git tag -a '${{ github.event.inputs.version }}' -m '${{ github.event.inputs.version }}'
-          git push origin '${{ github.event.inputs.version }}'
-      - name: Make a release
+          git tag -a '${{ needs.Resolve.outputs.tag }}' -m '${{ needs.Resolve.outputs.tag }}'
+          git push origin '${{ needs.Resolve.outputs.tag }}'
+      - name: Create GitHub Release
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
-          gh release create --title 'v${{ github.event.inputs.version }}' --generate-notes --verify-tag '${{ github.event.inputs.version }}' release/*.tar.gz
+          EXTRA=""
+          if [ "${{ needs.Resolve.outputs.prerelease }}" = "true" ]; then
+            EXTRA="--prerelease"
+          fi
+          gh release create '${{ needs.Resolve.outputs.tag }}' \
+            --title '${{ needs.Resolve.outputs.tag }}' \
+            --generate-notes \
+            --verify-tag \
+            $EXTRA \
+            release/*.tar.gz release/SHA256SUMS.txt
+
+  Docker:
+    name: Build & Push GHCR Image
+    permissions:
+      contents: read
+      packages: write
+    runs-on: ubuntu-latest
+    needs: [Resolve, Build]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=semver,pattern={{version}},value=${{ needs.Resolve.outputs.tag }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ needs.Resolve.outputs.tag }}
+            type=raw,value=latest,enable=${{ needs.Resolve.outputs.prerelease == 'false' }}
+      - name: Build and push multi-arch image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64,linux/arm/v7
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            VERSION=${{ needs.Resolve.outputs.version }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

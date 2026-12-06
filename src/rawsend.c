@@ -23,7 +23,6 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <linux/netfilter.h>
-#include <net/ethernet.h>
 #include <net/if.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -69,7 +68,8 @@ static int open_marked_socket(int af, int type, int proto)
 int ff_rawsend_setup(void)
 {
     ff_rawsend_cleanup();
-    /* protocol=0 avoids registering a ptype_all kernel tap while still allowing sendto() */
+    /* protocol=0 avoids registering a ptype_all kernel tap while still
+     * allowing sendto() */
     g_pkt_fd = open_marked_socket(AF_PACKET, SOCK_DGRAM, 0);
     if (g_pkt_fd < 0) {
         return -1;
@@ -284,12 +284,14 @@ static int handle_tcp(struct sockaddr_ll *sll, uint8_t *pkt_data,
 
     sll->sll_pkttype = 0;
 
-    /* Fast path: pure ACK / FIN / RST never triggers injection; skip flow table */
+    /* Fast path: pure ACK / FIN / RST never triggers injection; skip flow
+     * table */
     if (!tcph->syn && (tcph->fin || tcph->rst || m->payload_len == 0)) {
         return NF_ACCEPT;
     }
 
-    /* SYN (without ACK): strip TFO cookie, cache peer MAC, reset reused 5-tuple without allocating */
+    /* SYN (without ACK): strip TFO cookie, cache peer MAC, reset reused
+     * 5-tuple without allocating */
     if (tcph->syn && !tcph->ack) {
         ff_flow_make_key(IPPROTO_TCP, &m->src_ip, m->sport, &m->dst_ip,
                          m->dport, &fkey);
@@ -310,7 +312,8 @@ static int handle_tcp(struct sockaddr_ll *sll, uint8_t *pkt_data,
         return NF_ACCEPT;
     }
 
-    /* SYN-ACK: evaluate handshake-phase rules (early injection before any L7 data) */
+    /* SYN-ACK: evaluate handshake-phase rules (early injection before any L7
+     * data) */
     if (tcph->syn && tcph->ack) {
         ff_match_ctx_t mctx;
         ff_decision_t dec;
@@ -351,8 +354,9 @@ static int handle_tcp(struct sockaddr_ll *sll, uint8_t *pkt_data,
                     flow->decoy_idx = dec.decoy_idx;
                     flow->decoys_sent += (uint32_t) repeat;
                 }
-                log_action("[TCP-HS-OUT]", m, g_ctx.cfg.rules[dec.rule_idx].name,
-                           d->name, ttl, NULL);
+                log_action("[TCP-HS-OUT]", m,
+                           g_ctx.cfg.rules[dec.rule_idx].name, d->name, ttl,
+                           NULL);
             }
             return NF_ACCEPT;
         }
@@ -387,21 +391,23 @@ static int handle_tcp(struct sockaddr_ll *sll, uint8_t *pkt_data,
             uint32_t seq_new = htonl(ntohl(tcph->seq) + 1);
             int snat = ff_fw_tcp_needs_snat();
 
-            /* Release SYN-ACK first so DPI observes valid handshake order before decoy */
+            /* Release SYN-ACK first so DPI observes valid handshake order
+             * before decoy */
             if (accept_now) {
                 accept_now(accept_arg);
             }
-            if (inject_tcp_decoy(sll, &m->src_ip, &m->dst_ip, ttl, tcph->source,
-                                 tcph->dest, seq_new, tcph->ack_seq, d, repeat,
-                                 snat) == 0) {
+            if (inject_tcp_decoy(sll, &m->src_ip, &m->dst_ip, ttl,
+                                 tcph->source, tcph->dest, seq_new,
+                                 tcph->ack_seq, d, repeat, snat) == 0) {
                 if (flow) {
                     flow->state = FF_FLOW_OBFUSCATED;
                     flow->rule_idx = dec.rule_idx;
                     flow->decoy_idx = dec.decoy_idx;
                     flow->decoys_sent += (uint32_t) repeat;
                 }
-                log_action("[TCP-HS-IN]", m, g_ctx.cfg.rules[dec.rule_idx].name,
-                           d->name, ttl, NULL);
+                log_action("[TCP-HS-IN]", m,
+                           g_ctx.cfg.rules[dec.rule_idx].name, d->name, ttl,
+                           NULL);
             }
             return NF_ACCEPT;
         }
@@ -436,22 +442,26 @@ static int handle_tcp(struct sockaddr_ll *sll, uint8_t *pkt_data,
         return NF_ACCEPT;
     }
 
-    int has_peer = is_in_pkt ? 1 : (ff_flow_peer_get(&m->dst_ip, sll->sll_addr) == 0);
+    int has_peer = is_in_pkt
+                       ? 1
+                       : (ff_flow_peer_get(&m->dst_ip, sll->sll_addr) == 0);
     uint8_t ttl = g_ctx.cfg.ttl;
     int repeat = g_ctx.cfg.repeat;
     const ff_decoy_t *d = &g_ctx.cfg.decoys[dec.decoy_idx];
     int snat = is_out_pkt && (ff_fw_tcp_needs_snat() || !has_peer);
     int res;
     if (is_out_pkt) {
-        /* Inject ttl-limited decoy directly before real outbound data packet */
+        /* Inject ttl-limited decoy directly before real outbound data packet
+         */
         res = inject_tcp_decoy(sll, &m->src_ip, &m->dst_ip, ttl, tcph->source,
                                tcph->dest, tcph->seq, tcph->ack_seq, d, repeat,
                                snat);
     } else {
-        uint32_t ack_next = htonl(ntohl(tcph->seq) + (uint32_t) m->payload_len);
+        uint32_t ack_next = htonl(ntohl(tcph->seq) +
+                                  (uint32_t) m->payload_len);
         res = inject_tcp_decoy(sll, &m->dst_ip, &m->src_ip, ttl, tcph->dest,
-                               tcph->source, tcph->ack_seq, ack_next, d, repeat,
-                               0);
+                               tcph->source, tcph->ack_seq, ack_next, d,
+                               repeat, 0);
     }
 
     if (res == 0) {
@@ -527,7 +537,8 @@ static int handle_udp(struct sockaddr_ll *sll, ff_pkt_meta_t *m)
         res = inject_udp_decoy(sll, &m->dst_ip, &m->src_ip, ttl, udph->dest,
                                udph->source, d, repeat, 0);
     } else {
-        /* Outbound UDP (pre-SNAT hook): use SOCK_RAW so decoy gets SNATed identically */
+        /* Outbound UDP (pre-SNAT hook): use SOCK_RAW so decoy gets SNATed
+         * identically */
         res = inject_udp_decoy(sll, &m->src_ip, &m->dst_ip, ttl, udph->source,
                                udph->dest, d, repeat, 1);
     }

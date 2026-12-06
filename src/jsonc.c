@@ -129,12 +129,24 @@ static char *jparse_str_raw(jparse_t *jp)
         if (c == '\\') {
             char e = *jp->p++;
             switch (e) {
-                case '"':  c = '"'; break;
-                case '\\': c = '\\'; break;
-                case '/':  c = '/'; break;
-                case 'n':  c = '\n'; break;
-                case 'r':  c = '\r'; break;
-                case 't':  c = '\t'; break;
+                case '"':
+                    c = '"';
+                    break;
+                case '\\':
+                    c = '\\';
+                    break;
+                case '/':
+                    c = '/';
+                    break;
+                case 'n':
+                    c = '\n';
+                    break;
+                case 'r':
+                    c = '\r';
+                    break;
+                case 't':
+                    c = '\t';
+                    break;
                 default:
                     free(buf);
                     if (jp->err && jp->err_sz > 0) {
@@ -320,7 +332,8 @@ static ff_jval_t *jparse_val(jparse_t *jp, int depth)
             v->bval = 1;
         return v;
     }
-    if (strncmp(jp->p, "false", 5) == 0 && !isalnum((unsigned char) jp->p[5])) {
+    if (strncmp(jp->p, "false", 5) == 0 &&
+        !isalnum((unsigned char) jp->p[5])) {
         jp->p += 5;
         ff_jval_t *v = jval_new(FF_J_BOOL, ln);
         if (v)
@@ -353,7 +366,7 @@ static ff_jval_t *jparse_val(jparse_t *jp, int depth)
 }
 
 ff_jval_t *ff_jsonc_parse(const char *text, const char *source_name,
-                         char *err_buf, size_t err_sz)
+                          char *err_buf, size_t err_sz)
 {
     jparse_t jp;
     ff_jval_t *root;

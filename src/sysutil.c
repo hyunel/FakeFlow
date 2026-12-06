@@ -145,7 +145,8 @@ int ff_sys_signal_setup(void)
 
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = SIG_IGN;
-    if (sigaction(SIGPIPE, &sa, NULL) < 0 || sigaction(SIGHUP, &sa, NULL) < 0) {
+    if (sigaction(SIGPIPE, &sa, NULL) < 0 ||
+        sigaction(SIGHUP, &sa, NULL) < 0) {
         FF_ERR("sigaction(IGN) failed: %s", strerror(errno));
         return -1;
     }
@@ -193,8 +194,8 @@ int ff_sys_kill_running(int sig)
             continue;
         }
 
-        if (snprintf(exe_path, sizeof(exe_path), "/proc/%s/exe", ent->d_name) >=
-            (int) sizeof(exe_path)) {
+        if (snprintf(exe_path, sizeof(exe_path), "/proc/%s/exe",
+                     ent->d_name) >= (int) sizeof(exe_path)) {
             continue;
         }
         len = readlink(exe_path, proc_path, sizeof(proc_path) - 1);

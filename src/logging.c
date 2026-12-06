@@ -58,7 +58,8 @@ int ff_log_setup(void)
         g_ctx.log_fp = fopen(g_ctx.cfg.log_file, "a");
         if (!g_ctx.log_fp) {
             g_ctx.log_fp = stderr;
-            FF_ERR("fopen(%s) failed: %s", g_ctx.cfg.log_file, strerror(errno));
+            FF_ERR("fopen(%s) failed: %s", g_ctx.cfg.log_file,
+                   strerror(errno));
             return -1;
         }
     } else {

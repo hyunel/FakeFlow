@@ -55,8 +55,9 @@ uint16_t ff_pkt_ip4_checksum(const void *hdr, size_t hdr_len)
     return csum_finish(csum_add(0, hdr, hdr_len));
 }
 
-uint16_t ff_pkt_l4_checksum_v4(uint32_t saddr_be, uint32_t daddr_be, uint8_t proto,
-                           const void *l4_pkt, size_t l4_len)
+uint16_t ff_pkt_l4_checksum_v4(uint32_t saddr_be, uint32_t daddr_be,
+                               uint8_t proto, const void *l4_pkt,
+                               size_t l4_len)
 {
     uint8_t pseudo[12];
     memcpy(pseudo, &saddr_be, 4);
@@ -76,8 +77,8 @@ uint16_t ff_pkt_l4_checksum_v4(uint32_t saddr_be, uint32_t daddr_be, uint8_t pro
 }
 
 uint16_t ff_pkt_l4_checksum_v6(const struct in6_addr *saddr,
-                           const struct in6_addr *daddr, uint8_t proto,
-                           const void *l4_pkt, size_t l4_len)
+                               const struct in6_addr *daddr, uint8_t proto,
+                               const void *l4_pkt, size_t l4_len)
 {
     uint8_t pseudo[40];
     uint32_t len_be = htonl((uint32_t) l4_len);
@@ -268,11 +269,11 @@ int ff_pkt_build_tcp(uint8_t *buf, size_t buf_sz, const ff_ip_t *src_ip,
 
     if (src_ip->family == AF_INET) {
         tcph->check = ff_pkt_l4_checksum_v4(src_ip->u.v4.s_addr,
-                                        dst_ip->u.v4.s_addr, IPPROTO_TCP, tcph,
-                                        l4_len);
+                                            dst_ip->u.v4.s_addr, IPPROTO_TCP,
+                                            tcph, l4_len);
     } else {
         tcph->check = ff_pkt_l4_checksum_v6(&src_ip->u.v6, &dst_ip->u.v6,
-                                        IPPROTO_TCP, tcph, l4_len);
+                                            IPPROTO_TCP, tcph, l4_len);
     }
 
     return (int) (l3_len + l4_len);
@@ -303,11 +304,11 @@ int ff_pkt_build_udp(uint8_t *buf, size_t buf_sz, const ff_ip_t *src_ip,
 
     if (src_ip->family == AF_INET) {
         udph->check = ff_pkt_l4_checksum_v4(src_ip->u.v4.s_addr,
-                                        dst_ip->u.v4.s_addr, IPPROTO_UDP, udph,
-                                        l4_len);
+                                            dst_ip->u.v4.s_addr, IPPROTO_UDP,
+                                            udph, l4_len);
     } else {
         udph->check = ff_pkt_l4_checksum_v6(&src_ip->u.v6, &dst_ip->u.v6,
-                                        IPPROTO_UDP, udph, l4_len);
+                                            IPPROTO_UDP, udph, l4_len);
     }
 
     return (int) (l3_len + l4_len);
@@ -350,12 +351,12 @@ int ff_pkt_strip_tfo(uint8_t *pkt_data, size_t pkt_len, ff_pkt_meta_t *meta)
         tcph->check = 0;
         if (meta->family == AF_INET) {
             struct iphdr *iph = (struct iphdr *) pkt_data;
-            tcph->check = ff_pkt_l4_checksum_v4(iph->saddr, iph->daddr, IPPROTO_TCP,
-                                            tcph, l4_len);
+            tcph->check = ff_pkt_l4_checksum_v4(iph->saddr, iph->daddr,
+                                                IPPROTO_TCP, tcph, l4_len);
         } else if (meta->family == AF_INET6) {
             struct ip6_hdr *ip6 = (struct ip6_hdr *) pkt_data;
             tcph->check = ff_pkt_l4_checksum_v6(&ip6->ip6_src, &ip6->ip6_dst,
-                                            IPPROTO_TCP, tcph, l4_len);
+                                                IPPROTO_TCP, tcph, l4_len);
         }
     }
 

@@ -78,16 +78,22 @@ static int build_http_req(const ff_decoy_t *d, uint8_t *buf, size_t buf_sz,
 static int build_tls_client_hello(const char *sni_tmpl, uint8_t *buf,
                                   size_t buf_sz, size_t *out_len)
 {
-    static const uint8_t ciphers[] = {
-        0x13, 0x01, 0x13, 0x02, 0x13, 0x03,
-        0xc0, 0x2b, 0xc0, 0x2f, 0xcc, 0xa9, 0xcc, 0xa8
-    };
-    static const uint8_t ext_tail[] = {
-        0x00, 0x2b, 0x00, 0x05, 0x04, 0x03, 0x04, 0x03, 0x03, /* supported_versions */
-        0x00, 0x0a, 0x00, 0x06, 0x00, 0x04, 0x00, 0x1d, 0x00, 0x17, /* supported_groups */
-        0x00, 0x0d, 0x00, 0x0a, 0x00, 0x08, 0x04, 0x03, 0x08, 0x04, 0x04, 0x01, 0x05, 0x03, /* sig_algs */
-        0x00, 0x10, 0x00, 0x0e, 0x00, 0x0c, 0x02, 'h', '2', 0x08, 'h', 't', 't', 'p', '/', '1', '.', '1' /* ALPN */
-    };
+    static const uint8_t ciphers[] = {0x13, 0x01, 0x13, 0x02, 0x13,
+                                      0x03, 0xc0, 0x2b, 0xc0, 0x2f,
+                                      0xcc, 0xa9, 0xcc, 0xa8};
+    static const uint8_t
+        ext_tail[] =
+            {
+                0x00, 0x2b, 0x00, 0x05, 0x04, 0x03, 0x04,
+                0x03, 0x03, /* supported_versions */
+                0x00, 0x0a, 0x00, 0x06, 0x00, 0x04, 0x00,
+                0x1d, 0x00, 0x17, /* supported_groups */
+                0x00, 0x0d, 0x00, 0x0a, 0x00, 0x08, 0x04,
+                0x03, 0x08, 0x04, 0x04, 0x01, 0x05, 0x03, /* sig_algs */
+                0x00, 0x10, 0x00, 0x0e, 0x00, 0x0c, 0x02,
+                'h',  '2',  0x08, 'h',  't',  't',  'p',
+                '/',  '1',  '.',  '1' /* ALPN */
+            };
 
     char sni[FF_HOST_MAX];
     resolve_host(sni_tmpl, sni);
@@ -162,8 +168,9 @@ static int build_tls_client_hello(const char *sni_tmpl, uint8_t *buf,
 static int build_ssh_banner(const ff_decoy_t *d, uint8_t *buf, size_t buf_sz,
                             size_t *out_len)
 {
-    const char *banner =
-        d->banner[0] ? d->banner : "SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13";
+    const char *banner = d->banner[0]
+                             ? d->banner
+                             : "SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13";
     int n = snprintf((char *) buf, buf_sz, "%s\r\n", banner);
     if (n < 0 || (size_t) n >= buf_sz) {
         return -1;
@@ -262,7 +269,8 @@ static int build_quic_initial(const ff_decoy_t *d, uint8_t *buf, size_t buf_sz,
     if (pkt_len > buf_sz) {
         return -1;
     }
-    if (build_tls_client_hello(d->host, tls_ch, sizeof(tls_ch), &tls_len) < 0) {
+    if (build_tls_client_hello(d->host, tls_ch, sizeof(tls_ch), &tls_len) <
+        0) {
         return -1;
     }
 
@@ -337,7 +345,8 @@ int ff_decoy_setup_all(ff_config_t *cfg)
         switch (d->type) {
             case FF_DECOY_HTTP:
                 d->dynamic = (d->host[0] == '*' && d->host[1] == '.') ? 1 : 0;
-                res = build_http_req(d, d->data, sizeof(d->data), &d->data_len);
+                res = build_http_req(d, d->data, sizeof(d->data),
+                                     &d->data_len);
                 break;
             case FF_DECOY_TLS:
                 d->dynamic = 1;
@@ -345,11 +354,13 @@ int ff_decoy_setup_all(ff_config_t *cfg)
                                              &d->data_len);
                 break;
             case FF_DECOY_SSH:
-                res = build_ssh_banner(d, d->data, sizeof(d->data), &d->data_len);
+                res = build_ssh_banner(d, d->data, sizeof(d->data),
+                                       &d->data_len);
                 break;
             case FF_DECOY_SIP:
                 d->dynamic = 1;
-                res = build_sip_invite(d, d->data, sizeof(d->data), &d->data_len);
+                res = build_sip_invite(d, d->data, sizeof(d->data),
+                                       &d->data_len);
                 break;
             case FF_DECOY_RTP:
                 d->dynamic = 1;

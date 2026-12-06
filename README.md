@@ -10,6 +10,19 @@ Merged and refactored from [FakeHTTP](https://github.com/MikeWang000000/FakeHTTP
 fakeflow -c configs/unicom-qos.jsonc
 ```
 
+<details>
+<summary>Docker</summary>
+
+```bash
+docker run -d --name fakeflow --restart always \
+  --network host \
+  --cap-add NET_ADMIN --cap-add NET_RAW --cap-add SYS_NICE \
+  -v /path/to/config.jsonc:/etc/fakeflow/config.jsonc:ro \
+  ghcr.io/hyunel/fakeflow:latest
+```
+
+</details>
+
 
 ## Build
 

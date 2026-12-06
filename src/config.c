@@ -25,6 +25,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #include "jsonc.h"
 #include "logging.h"
@@ -66,8 +67,8 @@ static int parse_u32_str(const char *s, uint32_t *out)
     return 0;
 }
 
-static int parse_port_jval(const ff_jval_t *v, ff_port_range_t *arr, size_t *cnt,
-                           size_t max_cnt, const char *src)
+static int parse_port_jval(const ff_jval_t *v, ff_port_range_t *arr,
+                           size_t *cnt, size_t max_cnt, const char *src)
 {
     if (v->type == FF_J_INT) {
         if (v->ival < 0 || v->ival > 65535 || *cnt >= max_cnt) {
@@ -81,7 +82,8 @@ static int parse_port_jval(const ff_jval_t *v, ff_port_range_t *arr, size_t *cnt
         return 0;
     }
     if (v->type == FF_J_STR) {
-        if (*cnt >= max_cnt || ff_net_parse_port_range(v->sval, &arr[*cnt]) < 0) {
+        if (*cnt >= max_cnt ||
+            ff_net_parse_port_range(v->sval, &arr[*cnt]) < 0) {
             FF_ERR("%s:%d: invalid port range '%s'", src, v->line, v->sval);
             return -1;
         }
@@ -133,7 +135,8 @@ static int parse_decoy_obj(const ff_jval_t *obj, const char *auto_name,
         return -1;
     }
     if (cfg->decoy_cnt >= FF_MAX_DECOYS) {
-        FF_ERR("%s:%d: too many decoys (max %d)", src, obj->line, FF_MAX_DECOYS);
+        FF_ERR("%s:%d: too many decoys (max %d)", src, obj->line,
+               FF_MAX_DECOYS);
         return -1;
     }
 
@@ -165,7 +168,8 @@ static int parse_decoy_obj(const ff_jval_t *obj, const char *auto_name,
             else if (strcasecmp(v->sval, "custom") == 0)
                 d->type = FF_DECOY_CUSTOM;
             else {
-                FF_ERR("%s:%d: unknown decoy type '%s'", src, v->line, v->sval);
+                FF_ERR("%s:%d: unknown decoy type '%s'", src, v->line,
+                       v->sval);
                 return -1;
             }
         } else if ((strcmp(k, "host") == 0 || strcmp(k, "sni") == 0 ||
@@ -183,8 +187,8 @@ static int parse_decoy_obj(const ff_jval_t *obj, const char *auto_name,
         } else if (strcmp(k, "payload_type") == 0 && v->type == FF_J_INT &&
                    v->ival >= 0 && v->ival <= 127) {
             d->rtp_pt = (uint8_t) v->ival;
-        } else if (strcmp(k, "size") == 0 && v->type == FF_J_INT && v->ival >= 16 &&
-                   v->ival <= FF_DECOY_MAX_LEN) {
+        } else if (strcmp(k, "size") == 0 && v->type == FF_J_INT &&
+                   v->ival >= 16 && v->ival <= FF_DECOY_MAX_LEN) {
             d->packet_size = (uint16_t) v->ival;
         } else {
             FF_ERR("%s:%d: invalid decoy key/value '%s'", src, v->line, k);
@@ -260,16 +264,16 @@ static int parse_match_obj(const ff_jval_t *m, ff_rule_t *r, const char *src)
                                 src) < 0)
                 return -1;
         } else if (strcmp(k, "src_port") == 0) {
-            if (parse_port_jval(v, r->src_ports, &r->src_port_cnt, FF_MAX_PORTS,
-                                src) < 0)
+            if (parse_port_jval(v, r->src_ports, &r->src_port_cnt,
+                                FF_MAX_PORTS, src) < 0)
                 return -1;
         } else if (strcmp(k, "dst_port") == 0) {
-            if (parse_port_jval(v, r->dst_ports, &r->dst_port_cnt, FF_MAX_PORTS,
-                                src) < 0)
+            if (parse_port_jval(v, r->dst_ports, &r->dst_port_cnt,
+                                FF_MAX_PORTS, src) < 0)
                 return -1;
         } else if (strcmp(k, "port") == 0) {
-            if (parse_port_jval(v, r->any_ports, &r->any_port_cnt, FF_MAX_PORTS,
-                                src) < 0)
+            if (parse_port_jval(v, r->any_ports, &r->any_port_cnt,
+                                FF_MAX_PORTS, src) < 0)
                 return -1;
         } else if (strcmp(k, "proto") == 0) {
             if (v->type == FF_J_STR) {
@@ -317,7 +321,8 @@ static int parse_match_obj(const ff_jval_t *m, ff_rule_t *r, const char *src)
                              v->items[j]->sval);
                 }
             } else {
-                FF_ERR("%s:%d: 'domain' must be string or array", src, v->line);
+                FF_ERR("%s:%d: 'domain' must be string or array", src,
+                       v->line);
                 return -1;
             }
         } else {
@@ -423,8 +428,10 @@ static int parse_rule_obj(const ff_jval_t *obj, size_t ridx, ff_config_t *cfg,
                             return -1;
                     } else if (v->items[j]->type == FF_J_OBJ) {
                         char aname[FF_NAME_MAX];
-                        snprintf(aname, sizeof(aname), "%.40s_d%zu", r->name, j);
-                        int idx = parse_decoy_obj(v->items[j], aname, cfg, src);
+                        snprintf(aname, sizeof(aname), "%.40s_d%zu", r->name,
+                                 j);
+                        int idx = parse_decoy_obj(v->items[j], aname, cfg,
+                                                  src);
                         if (idx < 0 || r->decoy_cnt >= FF_MAX_RULE_DECOYS)
                             return -1;
                         r->decoy_indices[r->decoy_cnt++] = idx;
@@ -566,8 +573,8 @@ int ff_config_load_string(const char *text, const char *source_name,
             if (parse_port_jval(v, cfg->nf_ports, &cfg->nf_port_cnt,
                                 FF_MAX_NF_PORTS, source_name) < 0)
                 goto fail;
-        } else if (strcmp(k, "ttl") == 0 && v->type == FF_J_INT && v->ival >= 1 &&
-                   v->ival <= 255) {
+        } else if (strcmp(k, "ttl") == 0 && v->type == FF_J_INT &&
+                   v->ival >= 1 && v->ival <= 255) {
             cfg->ttl = (uint8_t) v->ival;
         } else if (strcmp(k, "repeat") == 0 && v->type == FF_J_INT &&
                    v->ival >= 1 && v->ival <= 10) {
@@ -609,8 +616,8 @@ int ff_config_load_string(const char *text, const char *source_name,
                     for (m = 0; m < gval->len; m++) {
                         char aname[FF_NAME_MAX];
                         snprintf(aname, sizeof(aname), "%.40s[%zu]", gname, m);
-                        int idx =
-                            parse_decoy_obj(gval->items[m], aname, cfg, source_name);
+                        int idx = parse_decoy_obj(gval->items[m], aname, cfg,
+                                                  source_name);
                         if (idx < 0 || g->cnt >= FF_MAX_RULE_DECOYS)
                             goto fail;
                         g->indices[g->cnt++] = idx;
@@ -708,18 +715,17 @@ void ff_config_dump(const ff_config_t *cfg)
             cfg->rule_cnt);
     for (i = 0; i < cfg->rule_cnt; i++) {
         const ff_rule_t *r = &cfg->rules[i];
-        FF_INFO("  Rule[%zu] '%s': action=%s dir=%s l4=%s trigger=%s "
-                "proto_mask=0x%05x decoys=%zu",
-                i, r->name,
-                r->action == FF_ACTION_BYPASS ? "bypass" : "obfuscate",
-                r->direction == FF_DIR_INBOUND
-                    ? "in"
-                    : (r->direction == FF_DIR_OUTBOUND ? "out" : "both"),
-                r->l4 == FF_L4_TCP ? "tcp"
-                                   : (r->l4 == FF_L4_UDP ? "udp" : "any"),
-                r->trigger == FF_TRIGGER_HANDSHAKE
-                    ? "handshake"
-                    : (r->trigger == FF_TRIGGER_PAYLOAD ? "payload" : "auto"),
-                r->proto_mask, r->decoy_cnt);
+        FF_INFO(
+            "  Rule[%zu] '%s': action=%s dir=%s l4=%s trigger=%s "
+            "proto_mask=0x%05x decoys=%zu",
+            i, r->name, r->action == FF_ACTION_BYPASS ? "bypass" : "obfuscate",
+            r->direction == FF_DIR_INBOUND
+                ? "in"
+                : (r->direction == FF_DIR_OUTBOUND ? "out" : "both"),
+            r->l4 == FF_L4_TCP ? "tcp" : (r->l4 == FF_L4_UDP ? "udp" : "any"),
+            r->trigger == FF_TRIGGER_HANDSHAKE
+                ? "handshake"
+                : (r->trigger == FF_TRIGGER_PAYLOAD ? "payload" : "auto"),
+            r->proto_mask, r->decoy_cnt);
     }
 }
