@@ -128,14 +128,6 @@ void ff_rule_eval_payload(const ff_config_t *cfg, const ff_match_ctx_t *ctx,
                 continue;
             }
         }
-        if (r->domain_cnt > 0) {
-            if (!ctx->has_l7 ||
-                !ff_net_domain_list_match(
-                    ctx->l7.domain, (const char(*)[FF_HOST_MAX]) r->domains,
-                    r->domain_cnt)) {
-                continue;
-            }
-        }
         out->matched = 1;
         out->rule_idx = (int) i;
         out->decoy_idx = ff_rule_pick_decoy(r, ctx);

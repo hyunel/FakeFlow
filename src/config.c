@@ -53,7 +53,6 @@ void ff_config_init_defaults(ff_config_t *cfg)
     cfg->ctmark_done = 0x00800000U;
     cfg->ttl = 2;
     cfg->repeat = 2;
-    cfg->inspect_packets = 6;
     cfg->log_level = FF_LOG_INFO;
 }
 
@@ -221,17 +220,6 @@ static int add_proto_item(const char *s, int line, void *ctx, const char *src)
         return -1;
     }
     *mask |= pm;
-    return 0;
-}
-
-static int add_domain_item(const char *s, int line, void *ctx, const char *src)
-{
-    ff_rule_t *r = (ff_rule_t *) ctx;
-    if (r->domain_cnt >= FF_MAX_DOMAINS) {
-        FF_ERR("%s:%d: too many domains (max %d)", src, line, FF_MAX_DOMAINS);
-        return -1;
-    }
-    snprintf(r->domains[r->domain_cnt++], FF_HOST_MAX, "%s", s);
     return 0;
 }
 
@@ -523,14 +511,6 @@ static int parse_match_obj(const ff_jval_t *m, ff_rule_t *r, int allow_l7,
             }
             if (foreach_str(v, add_proto_item, &r->proto_mask, src, k) < 0)
                 return -1;
-        } else if (strcmp(k, "domain") == 0) {
-            if (!allow_l7) {
-                FF_ERR("%s:%d: 'domain' is only allowed in policies.payload",
-                       src, v->line);
-                return -1;
-            }
-            if (foreach_str(v, add_domain_item, r, src, k) < 0)
-                return -1;
         } else {
             FF_ERR("%s:%d: unknown match key '%s'", src, v->line, k);
             return -1;
@@ -660,39 +640,6 @@ static int parse_rule_obj(const ff_jval_t *obj, size_t ridx, int is_payload,
                    obj->line, r->name);
             return -1;
         }
-        if (r->domain_cnt > 0) {
-            int has_pos_dom = 0;
-            for (size_t i = 0; i < r->domain_cnt; i++) {
-                if (r->domains[i][0] != '!') {
-                    has_pos_dom = 1;
-                    break;
-                }
-            }
-            if (r->proto_mask == 0) {
-                if (r->l4 == FF_L4_UDP) {
-                    FF_ERR("%s:%d: UDP rule '%s' cannot use 'domain' filter "
-                           "(supported: http, tls)",
-                           src, obj->line, r->name);
-                    return -1;
-                }
-                r->proto_mask = FF_PROTO_DOMAIN_MASK;
-            } else if (r->proto_mask != FF_PROTO_ANY) {
-                if ((r->proto_mask & FF_PROTO_DOMAIN_MASK) == 0) {
-                    FF_ERR("%s:%d: rule '%s' has 'domain' filter but none of "
-                           "its 'proto' values support domain extraction "
-                           "(supported: http, tls)",
-                           src, obj->line, r->name);
-                    return -1;
-                }
-                if (has_pos_dom &&
-                    (r->proto_mask & ~FF_PROTO_DOMAIN_MASK) != 0) {
-                    FF_ERR("%s:%d: rule '%s' has positive 'domain' filter "
-                           "combined with non-domain protocols",
-                           src, obj->line, r->name);
-                    return -1;
-                }
-            }
-        }
     }
     return 0;
 }
@@ -732,9 +679,6 @@ int ff_config_load_string(const char *text, const char *source_name,
         } else if (strcmp(k, "repeat") == 0 && v->type == FF_J_INT &&
                    v->ival >= 1 && v->ival <= 10) {
             cfg->repeat = (int) v->ival;
-        } else if (strcmp(k, "inspect_packets") == 0 && v->type == FF_J_INT &&
-                   v->ival >= 2 && v->ival <= 32) {
-            cfg->inspect_packets = (int) v->ival;
         } else if (strcmp(k, "log_level") == 0 && v->type == FF_J_STR) {
             if (strcasecmp(v->sval, "error") == 0)
                 cfg->log_level = FF_LOG_ERROR;
@@ -891,14 +835,13 @@ static void dump_rules(const char *stage, const ff_rule_t *rules, size_t cnt)
     for (size_t i = 0; i < cnt; i++) {
         const ff_rule_t *r = &rules[i];
         FF_INFO(
-            "  [%s:%zu] '%s': dir=%s l4=%s proto=0x%05x domains=%zu "
-            "decoys=%zu",
-            stage, i, r->name,
+            "  [%s:%zu] '%s': dir=%s l4=%s proto=0x%05x decoys=%zu", stage, i,
+            r->name,
             r->direction == FF_DIR_INBOUND
                 ? "in"
                 : (r->direction == FF_DIR_OUTBOUND ? "out" : "both"),
             r->l4 == FF_L4_TCP ? "tcp" : (r->l4 == FF_L4_UDP ? "udp" : "any"),
-            r->proto_mask, r->domain_cnt, r->decoy_cnt);
+            r->proto_mask, r->decoy_cnt);
     }
 }
 

@@ -37,7 +37,9 @@ typedef struct {
     struct tcphdr *tcph;
     struct udphdr *udph;
     uint8_t *payload;
-    size_t payload_len;
+    size_t payload_len;      /* bytes present in the (possibly truncated)
+                                capture */
+    size_t payload_wire_len; /* real payload length per IP header */
 } ff_pkt_meta_t;
 
 int ff_pkt_parse(uint8_t *pkt_data, size_t pkt_len, ff_pkt_meta_t *meta);

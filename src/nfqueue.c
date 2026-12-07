@@ -4,7 +4,7 @@
  * Uses libmnl + libnetfilter_queue (nfq_nlmsg_*) directly with:
  *   - NFQA_CFG_F_FAIL_OPEN | NFQA_CFG_F_CONNTRACK | NFQA_CFG_F_GSO
  *   - NETLINK_NO_ENOBUFS
- *   - Direct parsing of NFQA_CT (CTA_MARK, CTA_TUPLE_ORIG, CTA_TUPLE_REPLY)
+ *   - Direct parsing of NFQA_CT (CTA_TUPLE_ORIG, CTA_TUPLE_REPLY)
  *     and NFQA_CT_INFO (IP_CT_IS_REPLY)
  *   - Direct kernel ct->mark update via NFQA_CT (CTA_MARK + CTA_MARK_MASK)
  *
@@ -50,8 +50,10 @@
 #define NETLINK_NO_ENOBUFS 5
 #endif
 
-#define NFQ_COPY_LEN 8192
-#define NFQ_RECV_BUF 65536
+/* Only the first data packet's leading bytes are classified */
+#define NFQ_COPY_LEN     4096
+#define NFQ_RECV_BUF     65536
+#define NFQ_QUEUE_MAXLEN 4096 /* kernel default 1024; overflow = fail-open */
 
 static struct mnl_socket *g_nl = NULL;
 static uint32_t g_portid = 0;
@@ -278,12 +280,14 @@ int ff_nfq_setup(void)
     nfq_nlmsg_cfg_put_params(nlh, NFQNL_COPY_PACKET, NFQ_COPY_LEN);
     mnl_attr_put_u32(nlh, NFQA_CFG_FLAGS, htonl(flags));
     mnl_attr_put_u32(nlh, NFQA_CFG_MASK, htonl(flags));
+    mnl_attr_put_u32(nlh, NFQA_CFG_QUEUE_MAXLEN, htonl(NFQ_QUEUE_MAXLEN));
     if (send_cfg_ack(nlh) < 0) {
         flags = NFQA_CFG_F_FAIL_OPEN | NFQA_CFG_F_CONNTRACK;
         nlh = nfq_nlmsg_put(buf, NFQNL_MSG_CONFIG, g_ctx.cfg.nfq_num);
         nfq_nlmsg_cfg_put_params(nlh, NFQNL_COPY_PACKET, NFQ_COPY_LEN);
         mnl_attr_put_u32(nlh, NFQA_CFG_FLAGS, htonl(flags));
         mnl_attr_put_u32(nlh, NFQA_CFG_MASK, htonl(flags));
+        mnl_attr_put_u32(nlh, NFQA_CFG_QUEUE_MAXLEN, htonl(NFQ_QUEUE_MAXLEN));
         if (send_cfg_ack(nlh) < 0) {
             FF_ERR("NFQUEUE config(CONNTRACK|FAIL_OPEN) failed: %s "
                    "(missing nf_conntrack_netlink kernel module?)",
@@ -354,6 +358,8 @@ int ff_nfq_loop(void)
             return -1;
         }
         if (mnl_cb_run(buff, (size_t) n, 0, g_portid, queue_cb, NULL) < 0) {
+            /* NLMSG_ERROR for a verdict we sent (e.g. ct mark rejected) */
+            FF_DBG("NFQUEUE verdict error: %s", strerror(errno));
             err_cnt++;
             continue;
         }

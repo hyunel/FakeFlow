@@ -13,7 +13,6 @@
 
   "ttl": 2,
   "repeat": 2,
-  "inspect_packets": 6,
   "log_level": "info",
 
   "exclude": {
@@ -33,23 +32,13 @@
         "name": "severe_http",
         "match": {
           "l4": "tcp",
-          "proto": ["http"],
-          "domain": ["!.speedtest.net", "!.speedtest.cn", "!.10010.com", "!.cloudflare.com", "!test.ustc.edu.cn", "!www.baidu.com"]
+          "proto": ["http"]
         },
         "decoy": "http_speedtest"
       },
       {
         "name": "severe_tcp",
         "match": { "l4": "tcp", "proto": ["bt", "raw", "sip", "rtmp", "rtsp"] },
-        "decoy": "tls_speedtest"
-      },
-      {
-        "name": "severe_tls_pcdn",
-        "match": {
-          "l4": "tcp",
-          "proto": ["tls"],
-          "domain": [".bilivideo.com", ".douyinvod.com", ".pcs.baidu.com", "*pcdn*"]
-        },
         "decoy": "tls_speedtest"
       },
       {

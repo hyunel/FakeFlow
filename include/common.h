@@ -21,6 +21,7 @@
 #define FF_COMMON_H
 
 #include <netinet/in.h>
+#include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -36,10 +37,7 @@
 #define FF_MAX_CIDRS       32
 #define FF_MAX_MACS        16
 #define FF_MAX_PORTS       32
-#define FF_MAX_DOMAINS     32
 #define FF_MAX_RULE_DECOYS 16
-
-#define FF_TLS_REASM_MAX 4096
 
 typedef enum {
     FF_LOG_ERROR = 0,
@@ -105,8 +103,7 @@ enum {
     FF_PROTO_DNS = (1U << 16)
 };
 
-#define FF_PROTO_ANY         0xFFFFFFFFU
-#define FF_PROTO_DOMAIN_MASK (FF_PROTO_HTTP | FF_PROTO_TLS)
+#define FF_PROTO_ANY 0xFFFFFFFFU
 
 typedef struct {
     int family;
@@ -169,8 +166,6 @@ typedef struct {
     size_t any_port_cnt;
 
     uint32_t proto_mask;
-    char domains[FF_MAX_DOMAINS][FF_HOST_MAX];
-    size_t domain_cnt;
 
     int decoy_indices[FF_MAX_RULE_DECOYS];
     size_t decoy_cnt;
@@ -197,7 +192,6 @@ typedef struct {
     /* runtime defaults */
     uint8_t ttl;
     int repeat;
-    int inspect_packets;
 
     ff_log_level_t log_level;
     char log_file[FF_PATH_MAX];
@@ -220,7 +214,7 @@ typedef struct {
 } ff_config_t;
 
 typedef struct {
-    volatile int exit_flag;
+    volatile sig_atomic_t exit_flag;
     FILE *log_fp;
     ff_config_t cfg;
 } ff_context_t;

@@ -14,7 +14,6 @@
 
   "ttl": 2,
   "repeat": 2,
-  "inspect_packets": 6,
   "log_level": "info",              // error | warn | info | debug
 
   // Global kernel-level exclusions (never queued to userspace)
@@ -40,8 +39,8 @@
   },
 
   // Layered policies:
-  //   policies.early   -> L3/L4 handshake-stage rules (no proto/domain allowed)
-  //   policies.payload -> L7 payload-stage rules (evaluated strictly in order if early did not match)
+  //   policies.early   -> L3/L4 handshake-stage rules (no proto allowed)
+  //   policies.payload -> L7 rules on the first data packet (evaluated strictly in order if early did not match)
   "policies": {
     "early": [
       {
@@ -66,8 +65,7 @@
         "match": {
           "direction": "outbound",
           "l4": "tcp",
-          "proto": ["http"],
-          "domain": ["!.speedtest.net", "!.speedtest.cn", "!.10010.com", "!.cloudflare.com", "!test.ustc.edu.cn", "!www.baidu.com"]
+          "proto": ["http"]
         },
         "decoy": "http_speedtest"
       },
@@ -75,15 +73,6 @@
         "name": "severe_qos_tcp",
         "match": { "direction": "outbound", "l4": "tcp", "proto": ["bt", "raw", "sip", "rtmp", "rtsp"] },
         "decoy": "tls_pool"
-      },
-      {
-        "name": "severe_qos_tls_pcdn",
-        "match": {
-          "l4": "tcp",
-          "proto": ["tls"],
-          "domain": [".bilivideo.com", ".bilivideo.cn", ".douyinvod.com", ".douyincdn.com", ".pcs.baidu.com", "*pcdn*", "*mcdn*"]
-        },
-        "decoy": "tls_speedtest"
       },
       {
         "name": "severe_qos_udp",

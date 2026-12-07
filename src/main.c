@@ -35,7 +35,6 @@
 #include "netutil.h"
 #include "nfqueue.h"
 #include "rawsend.h"
-#include "reasm.h"
 #include "sysutil.h"
 
 #ifndef VERSION
@@ -130,36 +129,38 @@ int main(int argc, char *argv[])
     }
 
     if (daemon_flag) {
-        if (daemon(0, 0) < 0) {
-            FF_ERR("daemon() failed: %s", strerror(errno));
-            return EXIT_FAILURE;
-        }
         if (g_ctx.cfg.log_file[0] == '\0') {
             g_ctx.cfg.log_level = FF_LOG_ERROR;
         }
     }
 
+    /* Open the log before daemon() chdirs to / so relative paths work */
     if (ff_log_setup() < 0) {
         return EXIT_FAILURE;
+    }
+
+    if (daemon_flag && daemon(0, 0) < 0) {
+        FF_ERR("daemon() failed: %s", strerror(errno));
+        ff_log_cleanup();
+        return EXIT_FAILURE;
+    }
+
+    /* Before any firewall change, so SIGTERM during setup still cleans up */
+    if (ff_sys_signal_setup() < 0) {
+        goto clean_log;
     }
 
     FF_INFO("FakeFlow v" VERSION " starting (config=%s)", cfg_path);
     ff_config_dump(&g_ctx.cfg);
 
-    if (ff_reasm_setup(FF_TLS_REASM_MAX) < 0) {
-        goto clean_log;
-    }
     if (ff_rawsend_setup() < 0) {
-        goto clean_reasm;
+        goto clean_log;
     }
     if (ff_nfq_setup() < 0) {
         goto clean_raw;
     }
     if (ff_fw_setup(&g_ctx.cfg) < 0) {
         goto clean_nfq;
-    }
-    if (ff_sys_signal_setup() < 0) {
-        goto clean_fw;
     }
 
     (void) setpriority(PRIO_PROCESS, getpid(), -10);
@@ -171,14 +172,11 @@ int main(int argc, char *argv[])
 
     FF_INFO("Shutting down cleanly...");
 
-clean_fw:
     ff_fw_cleanup(&g_ctx.cfg);
 clean_nfq:
     ff_nfq_cleanup();
 clean_raw:
     ff_rawsend_cleanup();
-clean_reasm:
-    ff_reasm_cleanup();
 clean_log:
     ff_log_cleanup();
     return exitcode;

@@ -1,5 +1,5 @@
 /*
- * proto.c - FakeFlow L7 protocol classifier & domain extractor
+ * proto.c - FakeFlow L7 protocol classifier
  *
  * Original works Copyright (C) 2025  MikeWang000000
  *
@@ -33,154 +33,6 @@ static uint32_t rd_be32(const uint8_t *p)
 {
     return ((uint32_t) p[0] << 24) | ((uint32_t) p[1] << 16) |
            ((uint32_t) p[2] << 8) | p[3];
-}
-
-static void normalize_host(char *host)
-{
-    size_t len = strlen(host);
-
-    while (len > 0 && (host[len - 1] == ' ' || host[len - 1] == '\t')) {
-        host[--len] = '\0';
-    }
-    /* Strip :port (handle bracketed IPv6 [::1]:8080 vs hostname:8080) */
-    if (len > 0 && host[0] == '[') {
-        char *rb = strchr(host, ']');
-        if (rb) {
-            rb[1] = '\0';
-            len = strlen(host);
-        }
-    } else {
-        char *colon = strchr(host, ':');
-        if (colon) {
-            *colon = '\0';
-            len = (size_t) (colon - host);
-        }
-    }
-    /* Strip trailing FQDN dot(s) */
-    while (len > 0 && host[len - 1] == '.') {
-        host[--len] = '\0';
-    }
-}
-
-int ff_proto_extract_http_host(const uint8_t *data, size_t len, char *host_out,
-                               size_t host_sz)
-{
-    size_t i = 0;
-    if (!data || len < 12 || !host_out || host_sz < 2) {
-        return 0;
-    }
-    host_out[0] = '\0';
-
-    while (i + 6 < len) {
-        if (data[i] == '\r' && i + 1 < len && data[i + 1] == '\n') {
-            break;
-        }
-        if (strncasecmp((const char *) (data + i), "Host:", 5) == 0) {
-            size_t j = i + 5;
-            while (j < len && (data[j] == ' ' || data[j] == '\t')) {
-                j++;
-            }
-            size_t k = 0;
-            while (j < len && data[j] != '\r' && data[j] != '\n' &&
-                   k + 1 < host_sz) {
-                host_out[k++] = (char) data[j++];
-            }
-            host_out[k] = '\0';
-            normalize_host(host_out);
-            return host_out[0] != '\0' ? 1 : 0;
-        }
-        while (i < len && data[i] != '\n') {
-            i++;
-        }
-        if (i < len) {
-            i++;
-        }
-    }
-    return 0;
-}
-
-static int extract_tls_hs_sni(const uint8_t *hs, size_t len, char *sni_out,
-                              size_t sni_sz)
-{
-    size_t pos;
-
-    if (!hs || len < 38 || !sni_out || sni_sz < 2) {
-        return 0;
-    }
-    sni_out[0] = '\0';
-
-    if (hs[0] != 0x01 || hs[4] != 0x03 || hs[5] > 0x04) {
-        return 0;
-    }
-
-    pos = 4 + 2 + 32; /* hs_hdr(4) + legacy_ver(2) + random(32) */
-    if (pos >= len) {
-        return 0;
-    }
-
-    uint8_t sid_len = hs[pos++];
-    pos += sid_len;
-    if (pos + 2 > len) {
-        return 0;
-    }
-
-    uint16_t cs_len = rd_be16(hs + pos);
-    pos += 2 + cs_len;
-    if (pos + 1 > len) {
-        return 0;
-    }
-
-    uint8_t comp_len = hs[pos++];
-    pos += comp_len;
-    if (pos + 2 > len) {
-        return 0;
-    }
-
-    uint16_t ext_total = rd_be16(hs + pos);
-    pos += 2;
-    size_t ext_end = pos + ext_total;
-    if (ext_end > len) {
-        ext_end = len;
-    }
-
-    while (pos + 4 <= ext_end) {
-        uint16_t etype = rd_be16(hs + pos);
-        uint16_t elen = rd_be16(hs + pos + 2);
-        pos += 4;
-        if (pos + elen > ext_end) {
-            break;
-        }
-        if (etype == 0x0000 && elen >= 5) { /* SNI extension */
-            uint16_t list_len = rd_be16(hs + pos);
-            size_t sp = pos + 2;
-            size_t send = sp + list_len;
-            if (send > pos + elen) {
-                send = pos + elen;
-            }
-            if (sp + 3 <= send && hs[sp] == 0x00) {
-                uint16_t nlen = rd_be16(hs + sp + 1);
-                sp += 3;
-                if (sp + nlen <= send && nlen > 0 && nlen < sni_sz) {
-                    memcpy(sni_out, hs + sp, nlen);
-                    sni_out[nlen] = '\0';
-                    normalize_host(sni_out);
-                    return sni_out[0] != '\0' ? 1 : 0;
-                }
-            }
-        }
-        pos += elen;
-    }
-    return 0;
-}
-
-int ff_proto_extract_tls_sni(const uint8_t *data, size_t len, char *sni_out,
-                             size_t sni_sz)
-{
-    if (!data || len < 43 || data[0] != 0x16 || data[1] != 0x03 ||
-        data[2] > 0x04) {
-        return 0;
-    }
-    return extract_tls_hs_sni(data + 5, len - 5, sni_out, sni_sz);
 }
 
 static int is_http_prefix(const uint8_t *p, size_t len)
@@ -280,15 +132,6 @@ static void detect_tcp(const uint8_t *p, size_t len, ff_l7_info_t *out)
 {
     if (is_tls_record(p, len)) {
         out->proto = FF_PROTO_TLS;
-        if (p[0] == 0x16 && p[5] == 0x01) {
-            size_t total = 5U + (size_t) rd_be16(p + 3);
-            if (!ff_proto_extract_tls_sni(p, len, out->domain,
-                                          sizeof(out->domain)) &&
-                total > len) {
-                out->need_more = 1;
-                out->expected_len = total;
-            }
-        }
         return;
     }
 
@@ -320,8 +163,6 @@ static void detect_tcp(const uint8_t *p, size_t len, ff_l7_info_t *out)
 
     if (is_http_prefix(p, len)) {
         out->proto = FF_PROTO_HTTP;
-        (void) ff_proto_extract_http_host(p, len, out->domain,
-                                          sizeof(out->domain));
         return;
     }
 
@@ -375,14 +216,7 @@ static void detect_udp(const uint8_t *p, size_t len, ff_l7_info_t *out)
         }
     }
 
-    if (len >= 12 && (p[0] & 0xC0) == 0x80) {
-        uint8_t pt = p[1] & 0x7F;
-        if (pt <= 34 || pt >= 96) {
-            out->proto = FF_PROTO_RTP;
-            return;
-        }
-    }
-
+    /* DNS before RTP: the RTP heuristic accepts ~1/8 of random DNS IDs */
     if (len >= 17) {
         uint16_t qd = rd_be16(p + 4);
         uint16_t an = rd_be16(p + 6);
@@ -390,6 +224,14 @@ static void detect_udp(const uint8_t *p, size_t len, ff_l7_info_t *out)
         if (qd >= 1 && qd <= 4 && an <= 32 && lab >= 1 && lab <= 63 &&
             (size_t) (13 + lab) < len) {
             out->proto = FF_PROTO_DNS;
+            return;
+        }
+    }
+
+    if (len >= 12 && (p[0] & 0xC0) == 0x80) {
+        uint8_t pt = p[1] & 0x7F;
+        if (pt <= 34 || pt >= 96) {
+            out->proto = FF_PROTO_RTP;
             return;
         }
     }

@@ -40,7 +40,6 @@
 #include "netutil.h"
 #include "packet.h"
 #include "proto.h"
-#include "reasm.h"
 #include "rule.h"
 
 #ifndef IPV6_FREEBIND
@@ -56,7 +55,6 @@
 #endif
 
 static int g_raw4_fd = -1;
-static int g_raw4_if = -1;
 static int g_raw6_fd = -1;
 
 static int open_marked_raw(int af)
@@ -108,7 +106,6 @@ void ff_rawsend_cleanup(void)
     if (g_raw4_fd >= 0) {
         close(g_raw4_fd);
         g_raw4_fd = -1;
-        g_raw4_if = -1;
     }
     if (g_raw6_fd >= 0) {
         close(g_raw6_fd);
@@ -116,110 +113,78 @@ void ff_rawsend_cleanup(void)
     }
 }
 
-static int bind_raw_iface(int fd, int ifindex)
-{
-#ifdef SO_BINDTOIFINDEX
-    static int try_ifindex = 1;
-    if (try_ifindex) {
-        if (setsockopt(fd, SOL_SOCKET, SO_BINDTOIFINDEX, &ifindex,
-                       sizeof(ifindex)) == 0) {
-            return 0;
-        }
-        if (errno == ENOPROTOOPT) {
-            try_ifindex = 0;
-        } else {
-            return -1;
-        }
-    }
-#endif
-    char ifname[IF_NAMESIZE];
-    if (!if_indextoname((unsigned int) ifindex, ifname)) {
-        return -1;
-    }
-    return setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, ifname, strlen(ifname));
-}
-
+/* Egress interface is chosen per packet via IP_PKTINFO / IPV6_PKTINFO, so
+ * the shared raw sockets never need (re)binding when the WAN changes. */
 static int raw_send_buf(int wan_ifindex, const ff_ip_t *src_ip,
                         const ff_ip_t *dst_ip, const uint8_t *buf, size_t len)
 {
+    union {
+        struct sockaddr_in v4;
+        struct sockaddr_in6 v6;
+    } dst;
+    union {
+        struct cmsghdr align;
+        uint8_t v4[CMSG_SPACE(sizeof(struct in_pktinfo))];
+        uint8_t v6[CMSG_SPACE(sizeof(struct in6_pktinfo))];
+    } cbuf;
+    struct iovec iov;
+    struct msghdr msg;
+    struct cmsghdr *cm;
+    int fd;
+
     if (wan_ifindex <= 0) {
         return -1;
     }
+    memset(&dst, 0, sizeof(dst));
+    memset(&cbuf, 0, sizeof(cbuf));
+    memset(&msg, 0, sizeof(msg));
+    iov.iov_base = (void *) buf;
+    iov.iov_len = len;
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = &cbuf;
 
     if (dst_ip->family == AF_INET) {
-        if (g_raw4_fd < 0) {
-            return -1;
-        }
-        if (wan_ifindex != g_raw4_if) {
-            if (bind_raw_iface(g_raw4_fd, wan_ifindex) < 0) {
-                FF_DBG("bind_raw_iface(%d) failed: %s", wan_ifindex,
-                       strerror(errno));
-                return -1;
-            }
-            g_raw4_if = wan_ifindex;
-        }
-        struct sockaddr_in d4;
-        memset(&d4, 0, sizeof(d4));
-        d4.sin_family = AF_INET;
-        d4.sin_addr = dst_ip->u.v4;
-        ssize_t n = sendto(g_raw4_fd, buf, len, 0,
-                           (const struct sockaddr *) &d4, sizeof(d4));
-        if (n < 0) {
-            if (errno != EPERM) {
-                g_raw4_if = -1;
-            }
-            FF_DBG("sendto(raw4, if=%d) failed: %s", wan_ifindex,
-                   strerror(errno));
-            return -1;
-        }
-        return 0;
-    }
-
-    if (dst_ip->family == AF_INET6) {
-        if (g_raw6_fd < 0) {
-            return -1;
-        }
-        struct sockaddr_in6 d6;
-        struct iovec iov;
-        uint8_t cbuf[CMSG_SPACE(sizeof(struct in6_pktinfo))];
-        struct msghdr msg;
-        struct cmsghdr *cm;
-        struct in6_pktinfo *pi;
-
-        memset(&d6, 0, sizeof(d6));
-        d6.sin6_family = AF_INET6;
-        d6.sin6_addr = dst_ip->u.v6;
-
-        iov.iov_base = (void *) buf;
-        iov.iov_len = len;
-
-        memset(cbuf, 0, sizeof(cbuf));
-        memset(&msg, 0, sizeof(msg));
-        msg.msg_name = &d6;
-        msg.msg_namelen = sizeof(d6);
-        msg.msg_iov = &iov;
-        msg.msg_iovlen = 1;
-        msg.msg_control = cbuf;
-        msg.msg_controllen = sizeof(cbuf);
-
+        fd = g_raw4_fd;
+        dst.v4.sin_family = AF_INET;
+        dst.v4.sin_addr = dst_ip->u.v4;
+        msg.msg_name = &dst.v4;
+        msg.msg_namelen = sizeof(dst.v4);
+        msg.msg_controllen = sizeof(cbuf.v4);
+        cm = CMSG_FIRSTHDR(&msg);
+        cm->cmsg_level = IPPROTO_IP;
+        cm->cmsg_type = IP_PKTINFO;
+        cm->cmsg_len = CMSG_LEN(sizeof(struct in_pktinfo));
+        struct in_pktinfo *pi = (struct in_pktinfo *) CMSG_DATA(cm);
+        pi->ipi_ifindex = wan_ifindex;
+    } else if (dst_ip->family == AF_INET6) {
+        fd = g_raw6_fd;
+        dst.v6.sin6_family = AF_INET6;
+        dst.v6.sin6_addr = dst_ip->u.v6;
+        msg.msg_name = &dst.v6;
+        msg.msg_namelen = sizeof(dst.v6);
+        msg.msg_controllen = sizeof(cbuf.v6);
         cm = CMSG_FIRSTHDR(&msg);
         cm->cmsg_level = IPPROTO_IPV6;
         cm->cmsg_type = IPV6_PKTINFO;
-        cm->cmsg_len = CMSG_LEN(sizeof(*pi));
-        pi = (struct in6_pktinfo *) CMSG_DATA(cm);
+        cm->cmsg_len = CMSG_LEN(sizeof(struct in6_pktinfo));
+        struct in6_pktinfo *pi = (struct in6_pktinfo *) CMSG_DATA(cm);
         pi->ipi6_addr = src_ip->u.v6;
         pi->ipi6_ifindex = (unsigned int) wan_ifindex;
-
-        ssize_t n = sendmsg(g_raw6_fd, &msg, 0);
-        if (n < 0) {
-            FF_DBG("sendmsg(raw6, if=%d) failed: %s", wan_ifindex,
-                   strerror(errno));
-            return -1;
-        }
-        return 0;
+    } else {
+        return -1;
+    }
+    if (fd < 0) {
+        return -1;
     }
 
-    return -1;
+    if (sendmsg(fd, &msg, 0) < 0) {
+        FF_DBG("sendmsg(raw%s, if=%d) failed: %s",
+               dst_ip->family == AF_INET ? "4" : "6", wan_ifindex,
+               strerror(errno));
+        return -1;
+    }
+    return 0;
 }
 
 /*
@@ -327,11 +292,9 @@ static void log_inject(const char *tag, const ff_match_ctx_t *mctx,
     ff_net_ip_to_str(&mctx->src_ip, sip);
     ff_net_ip_to_str(&mctx->dst_ip, dip);
     if (mctx->has_l7 && mctx->l7.proto) {
-        FF_DBG("%s %s:%u -> %s:%u proto=%s%s%s%s rule=%s decoy=%s ttl=%u", tag,
-               sip, mctx->src_port, dip, mctx->dst_port,
-               ff_proto_to_name(mctx->l7.proto), mctx->l7.domain[0] ? "(" : "",
-               mctx->l7.domain[0] ? mctx->l7.domain : "",
-               mctx->l7.domain[0] ? ")" : "", rule ? rule : "-",
+        FF_DBG("%s %s:%u -> %s:%u proto=%s rule=%s decoy=%s ttl=%u", tag, sip,
+               mctx->src_port, dip, mctx->dst_port,
+               ff_proto_to_name(mctx->l7.proto), rule ? rule : "-",
                decoy ? decoy : "-", (unsigned) ttl);
     } else {
         FF_DBG("%s %s:%u -> %s:%u rule=%s decoy=%s ttl=%u", tag, sip,
@@ -399,7 +362,11 @@ static void resolve_wan_tuple(const ff_nfq_pkt_t *pkt, const ff_pkt_meta_t *m,
                 *wan_src = pkt->ct_reply.dst_ip;
                 *sport_be = htons(pkt->ct_reply.dport);
             } else if (!pkt->is_reply && m->family == AF_INET &&
-                       g_ctx.cfg.mode == FF_MODE_ROUTER) {
+                       g_ctx.cfg.mode == FF_MODE_ROUTER &&
+                       ff_net_ip_is_private_v4(&m->src_ip)) {
+                /* NAT not applied yet (first packet); only private sources
+                 * are guaranteed to be masqueraded - routed public LANs
+                 * keep their own address. */
                 struct in_addr wan_v4;
                 if (get_iface_ipv4(wan_ifindex, &wan_v4) == 0) {
                     wan_src->family = AF_INET;
@@ -428,19 +395,6 @@ static int has_payload_rules_for(ff_l4_t l4, ff_dir_t dir)
     for (size_t i = 0; i < g_ctx.cfg.payload_rule_cnt; i++) {
         const ff_rule_t *r = &g_ctx.cfg.payload_rules[i];
         if ((r->l4 == FF_L4_ANY || r->l4 == l4) && (r->direction & dir)) {
-            return 1;
-        }
-    }
-    return 0;
-}
-
-static int has_tls_domain_rule(ff_dir_t dir)
-{
-    for (size_t i = 0; i < g_ctx.cfg.payload_rule_cnt; i++) {
-        const ff_rule_t *r = &g_ctx.cfg.payload_rules[i];
-        if ((r->l4 == FF_L4_ANY || r->l4 == FF_L4_TCP) &&
-            (r->direction & dir) && r->domain_cnt > 0 &&
-            (r->proto_mask == 0 || (r->proto_mask & FF_PROTO_TLS))) {
             return 1;
         }
     }
@@ -501,7 +455,8 @@ static void handle_tcp(ff_nfq_pkt_t *pkt, ff_pkt_meta_t *m, int is_egress,
         return;
     }
 
-    /* Outbound 3rd-handshake pure ACK: evaluate early rules */
+    /* Pure ACK: the outbound 3WHS ACK evaluates early rules; any other pure
+     * ACK (e.g. inbound packet 3) just finishes the flow */
     if (m->payload_len == 0) {
         if (is_egress && !pkt->is_reply) {
             ff_rule_eval_early(&g_ctx.cfg, &mctx, &dec);
@@ -521,69 +476,31 @@ static void handle_tcp(ff_nfq_pkt_t *pkt, ff_pkt_meta_t *m, int is_egress,
             if (!has_payload_rules_for(FF_L4_TCP, FF_DIR_OUTBOUND)) {
                 out->set_ct_done = 1;
             }
+        } else {
+            out->set_ct_done = 1;
         }
         return;
     }
 
-    /* Data packet: check early rules first (e.g. piggybacked data on 3WHS ACK)
-     */
+    /* Data packet. Early rules are decided on handshake packets (SYN-ACK /
+     * 3rd ACK); a data packet matching one may have been queued before that
+     * verdict landed, so only finish the flow without a second decoy. */
     if (g_ctx.cfg.early_rule_cnt > 0) {
         ff_rule_eval_early(&g_ctx.cfg, &mctx, &dec);
         if (dec.matched) {
-            const ff_decoy_t *d = &g_ctx.cfg.decoys[dec.decoy_idx];
-            uint32_t seq_be = is_egress ? tcph->seq : tcph->ack_seq;
-            uint32_t ack_be = is_egress ? tcph->ack_seq
-                                        : htonl(ntohl(tcph->seq) +
-                                                (uint32_t) m->payload_len);
-            if (inject_tcp_decoy(wan_ifindex, &wan_src, &wan_dst,
-                                 g_ctx.cfg.ttl, sport_be, dport_be, seq_be,
-                                 ack_be, d, g_ctx.cfg.repeat) == 0) {
-                log_inject(is_egress ? "[TCP-EARLY-OUT]" : "[TCP-EARLY-IN]",
-                           &mctx, g_ctx.cfg.early_rules[dec.rule_idx].name,
-                           d->name, g_ctx.cfg.ttl);
-            }
             out->set_ct_done = 1;
             return;
         }
     }
 
-    /* Payload L7 stage with split TLS ClientHello reassembly */
-    ff_reasm_key_t rkey = {mctx.src_ip, mctx.dst_ip, mctx.src_port,
-                           mctx.dst_port};
-    const uint8_t *rbuf = NULL;
-    size_t rlen = 0;
-    uint32_t seq_host = ntohl(tcph->seq);
-    int rstate = ff_reasm_feed(&rkey, seq_host, m->payload, m->payload_len,
-                               &rbuf, &rlen);
-
-    if (rstate == 1) {
-        /* Still accumulating split ClientHello; keep ct DONE unset */
-        out->set_ct_done = 0;
-        return;
-    }
-
-    mctx.has_l7 = 1;
-    if (rstate == 2) {
-        ff_proto_detect(FF_L4_TCP, rbuf, rlen, &mctx.l7);
-        ff_reasm_drop(&rkey);
-    } else {
-        ff_proto_detect(FF_L4_TCP, m->payload, m->payload_len, &mctx.l7);
-        if (mctx.l7.need_more && has_tls_domain_rule(mctx.direction)) {
-            if (ff_reasm_start(&rkey, seq_host, mctx.l7.expected_len,
-                               m->payload, m->payload_len) == 0) {
-                out->set_ct_done = 0;
-                return;
-            }
-        }
-    }
-
-    /* Final payload decision: mark flow DONE in kernel conntrack */
+    /* Payload L7 stage: classify first data packet and mark flow DONE */
     out->set_ct_done = 1;
+    mctx.has_l7 = 1;
+    ff_proto_detect(FF_L4_TCP, m->payload, m->payload_len, &mctx.l7);
 
     ff_rule_eval_payload(&g_ctx.cfg, &mctx, &dec);
     if (!dec.matched) {
-        FF_DBG("[TCP-SKIP] proto=%s domain=%s",
-               ff_proto_to_name(mctx.l7.proto), mctx.l7.domain);
+        FF_DBG("[TCP-SKIP] proto=%s", ff_proto_to_name(mctx.l7.proto));
         return;
     }
 
@@ -591,7 +508,7 @@ static void handle_tcp(ff_nfq_pkt_t *pkt, ff_pkt_meta_t *m, int is_egress,
     uint32_t seq_be = is_egress ? tcph->seq : tcph->ack_seq;
     uint32_t ack_be = is_egress ? tcph->ack_seq
                                 : htonl(ntohl(tcph->seq) +
-                                        (uint32_t) m->payload_len);
+                                        (uint32_t) m->payload_wire_len);
     if (inject_tcp_decoy(wan_ifindex, &wan_src, &wan_dst, g_ctx.cfg.ttl,
                          sport_be, dport_be, seq_be, ack_be, d,
                          g_ctx.cfg.repeat) == 0) {
@@ -623,7 +540,9 @@ static void handle_udp(ff_nfq_pkt_t *pkt, ff_pkt_meta_t *m, int is_egress,
             if (inject_udp_decoy(wan_ifindex, &wan_src, &wan_dst,
                                  g_ctx.cfg.ttl, sport_be, dport_be, d,
                                  g_ctx.cfg.repeat) == 0) {
-                log_inject(is_egress ? "[UDP-EARLY-OUT]" : "[UDP-EARLY-IN]",
+                log_inject(mctx.direction == FF_DIR_OUTBOUND
+                               ? "[UDP-EARLY-OUT]"
+                               : "[UDP-EARLY-IN]",
                            &mctx, g_ctx.cfg.early_rules[dec.rule_idx].name,
                            d->name, g_ctx.cfg.ttl);
             }
@@ -636,17 +555,17 @@ static void handle_udp(ff_nfq_pkt_t *pkt, ff_pkt_meta_t *m, int is_egress,
     ff_proto_detect(FF_L4_UDP, m->payload, m->payload_len, &mctx.l7);
     ff_rule_eval_payload(&g_ctx.cfg, &mctx, &dec);
     if (!dec.matched) {
-        FF_DBG("[UDP-SKIP] proto=%s domain=%s",
-               ff_proto_to_name(mctx.l7.proto), mctx.l7.domain);
+        FF_DBG("[UDP-SKIP] proto=%s", ff_proto_to_name(mctx.l7.proto));
         return;
     }
 
     const ff_decoy_t *d = &g_ctx.cfg.decoys[dec.decoy_idx];
     if (inject_udp_decoy(wan_ifindex, &wan_src, &wan_dst, g_ctx.cfg.ttl,
                          sport_be, dport_be, d, g_ctx.cfg.repeat) == 0) {
-        log_inject(is_egress ? "[UDP-L7-OUT]" : "[UDP-L7-IN]", &mctx,
-                   g_ctx.cfg.payload_rules[dec.rule_idx].name, d->name,
-                   g_ctx.cfg.ttl);
+        log_inject(
+            mctx.direction == FF_DIR_OUTBOUND ? "[UDP-L7-OUT]" : "[UDP-L7-IN]",
+            &mctx, g_ctx.cfg.payload_rules[dec.rule_idx].name, d->name,
+            g_ctx.cfg.ttl);
     }
 }
 

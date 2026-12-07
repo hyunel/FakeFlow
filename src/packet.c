@@ -103,6 +103,7 @@ uint16_t ff_pkt_l4_checksum_v6(const struct in6_addr *saddr,
 int ff_pkt_parse(uint8_t *pkt_data, size_t pkt_len, ff_pkt_meta_t *meta)
 {
     size_t l3_len;
+    size_t ip_len = 0; /* datagram length per IP header (0 = unknown) */
     uint8_t version;
 
     if (!pkt_data || !meta || pkt_len < 1) {
@@ -127,6 +128,7 @@ int ff_pkt_parse(uint8_t *pkt_data, size_t pkt_len, ff_pkt_meta_t *meta)
         if (tot_len != 0 && tot_len < pkt_len) {
             pkt_len = tot_len; /* Strip trailing L2 padding */
         }
+        ip_len = tot_len;
         meta->family = AF_INET;
         meta->l4_proto = iph->protocol;
         meta->ttl = iph->ttl;
@@ -146,6 +148,7 @@ int ff_pkt_parse(uint8_t *pkt_data, size_t pkt_len, ff_pkt_meta_t *meta)
             if (tot_len < pkt_len) {
                 pkt_len = tot_len;
             }
+            ip_len = tot_len;
         }
         uint8_t nxt = ip6->ip6_nxt;
         int ext_hops = 0;
@@ -203,6 +206,9 @@ int ff_pkt_parse(uint8_t *pkt_data, size_t pkt_len, ff_pkt_meta_t *meta)
         meta->dport = ntohs(tcph->dest);
         meta->payload = pkt_data + l3_len + l4_len;
         meta->payload_len = pkt_len - l3_len - l4_len;
+        /* NFQUEUE copy range may truncate GSO/GRO packets */
+        meta->payload_wire_len = ip_len > pkt_len ? ip_len - l3_len - l4_len
+                                                  : meta->payload_len;
         return 0;
     }
 
@@ -224,6 +230,7 @@ int ff_pkt_parse(uint8_t *pkt_data, size_t pkt_len, ff_pkt_meta_t *meta)
         meta->dport = ntohs(udph->dest);
         meta->payload = pkt_data + l3_len + sizeof(struct udphdr);
         meta->payload_len = pkt_len - l3_len - sizeof(struct udphdr);
+        meta->payload_wire_len = meta->payload_len;
         return 0;
     }
 

@@ -1,5 +1,5 @@
 /*
- * logging.c - FakeFlow rate-limited logger
+ * logging.c - FakeFlow logger
  *
  * Original works Copyright (C) 2025  MikeWang000000
  *
